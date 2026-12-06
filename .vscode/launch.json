@@ -1,0 +1,14 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "黑魂 3 修改器 - Beason：源码调试",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/artifacts/debug/win-x64/DarkSouls3Trainer-Beason.exe",
+            "cwd": "${workspaceFolder}",
+            "preLaunchTask": "DS3: Compile for debugging",
+            "stopAtEntry": false
+        }
+    ]
+}
