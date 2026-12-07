@@ -52,6 +52,9 @@ constexpr int language_id = 123;
 constexpr int apply_attributes_id = 124;
 constexpr int online_warning_id = 125;
 constexpr int github_id = 126;
+constexpr int collection_filter_id = 127;
+constexpr int collection_list_id = 128;
+constexpr int collection_group_id = 130;
 constexpr int action_id = 200;
 constexpr int hotkey_bind_id = 400;
 constexpr int attribute_value_id = 500;
@@ -78,6 +81,10 @@ constexpr int mode_button_width = 166;
 constexpr int language_button_width = 78;
 constexpr int header_button_gap = 10;
 constexpr int numeric_input_limit = 32;
+constexpr int collection_sidebar_width = 256;
+constexpr int collection_gap = 18;
+constexpr int collection_status_width = 86;
+constexpr ULONGLONG collection_sample_ms = 1000;
 
 constexpr COLORREF canvas = RGB(23, 27, 29);
 constexpr COLORREF rail = RGB(30, 36, 39);
@@ -95,7 +102,7 @@ constexpr Phrase online_warning{
     L"请不要在联机模式下使用，可能导致游戏崩溃。",
     L"Do not use in online mode. Online use may crash the game."};
 
-enum class Page { combat, resources, stats, items };
+enum class Page { combat, resources, stats, items, collections };
 enum class ToggleState { off, preset, waiting, applied };
 enum class ItemFilter { initial, search, category };
 
@@ -114,6 +121,8 @@ constexpr PageInfo pages[] = {
     {{L"角色属性", L"Attributes"}, {L"输入目标数值并应用，等级随属性更新", L"Enter new values and apply them to update your attributes and level"},
      {L"生存属性", L"Survival Attributes"}, {L"战斗属性", L"Combat Attributes"}},
     {{L"物品添加", L"Add Items"}, {L"按分类、名称或物品 ID 筛选", L"Filter by category, name or item ID"},
+     {L"", L""}, {L"", L""}},
+    {{L"收集成就", L"Collections"}, {L"载入角色后自动读取收集进度", L"Collection progress updates while a character is loaded"},
      {L"", L""}, {L"", L""}},
 };
 
@@ -291,6 +300,8 @@ struct CatalogRow {
 struct AppUpdate {
     std::optional<Result> result;
     std::optional<AttributeSnapshot> attributes;
+    std::optional<CollectionProgress> collections;
+    std::optional<std::uint64_t> collection_visit;
     bool attributes_sampled{};
     bool can_grant{};
     bool grant_pending{};
@@ -372,6 +383,16 @@ struct Window {
     HWND souls = nullptr;
     HWND speed = nullptr;
     HWND apply_attributes_button = nullptr;
+    std::array<HWND, collection_count> collection_groups{};
+    HWND collection_filter = nullptr;
+    HWND collection_list = nullptr;
+    std::array<std::wstring, collection_count> collection_counts;
+    std::optional<CollectionProgress> collection_progress;
+    std::vector<std::size_t> collection_rows;
+    std::size_t selected_collection{};
+    bool collection_missing_only = true;
+    std::uint64_t collection_visit{};
+    ULONGLONG next_collection_sample{};
     HWND hot = nullptr;
     Page page = Page::combat;
     Status previous_status{};
@@ -448,6 +469,8 @@ struct Window {
         case item_next_page_id: return tr(L"下一页", L"Next");
         case language_id: return tr(L"English", L"中文");
         case github_id: return tr(L"GitHub ★ 求赞", L"★ Star on GitHub");
+        case collection_filter_id: return collection_missing_only ? tr(L"显示全部", L"Show All")
+                                                                    : tr(L"只看缺项", L"Missing Only");
         case apply_attributes_id: return tr(L"应用属性", L"Apply Attributes");
         case hotkey_toggle_id: return hotkeys_enabled ? tr(L"快捷键已启用", L"Hotkeys Enabled")
                                                        : tr(L"快捷键已暂停", L"Hotkeys Paused");
@@ -496,7 +519,7 @@ struct Window {
         medium = make_font(16, FW_SEMIBOLD);
         english_nav = make_font(14, FW_SEMIBOLD);
         heading = make_font(28, FW_SEMIBOLD);
-        for (HWND control : {search, category, item_list, quantity, souls, speed}) {
+        for (HWND control : {search, category, item_list, quantity, souls, speed, collection_list}) {
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(regular), TRUE);
         }
         for (HWND control : attribute_inputs)
@@ -691,6 +714,22 @@ struct Window {
         item_previous_page = create_button(button_text(item_previous_page_id), item_previous_page_id);
         item_next_page = create_button(button_text(item_next_page_id), item_next_page_id);
         item_page_caption = create_control(L"STATIC", L"", SS_CENTER | SS_CENTERIMAGE, item_page_caption_id);
+        for (std::size_t i = 0; i < collection_groups.size(); ++i)
+            collection_groups[i] = create_button(L"", collection_group_id + static_cast<int>(i));
+        collection_filter = create_button(button_text(collection_filter_id), collection_filter_id);
+        collection_list = create_control(WC_LISTVIEWW, L"", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL |
+                                         LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER, collection_list_id);
+        ListView_SetExtendedListViewStyle(collection_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+        ListView_SetBkColor(collection_list, surface);
+        ListView_SetTextBkColor(collection_list, surface);
+        ListView_SetTextColor(collection_list, primary);
+        for (int i = 0; i < 2; ++i) {
+            LVCOLUMNW column{};
+            column.mask = LVCF_SUBITEM;
+            column.iSubItem = i;
+            ListView_InsertColumn(collection_list, i, &column);
+        }
+        update_collection_view(true);
 #ifdef DS3_ITEM_TIMING
         if (item_timing::samples().enabled) {
             SetWindowSubclass(item_list, timing_paint, 1, reinterpret_cast<DWORD_PTR>(this));
@@ -723,7 +762,8 @@ struct Window {
             UINT flags;
         };
         std::vector<Position> positions;
-        positions.reserve(buttons.size() + hotkey_buttons.size() + nav.size() + attribute_inputs.size() + 15);
+        positions.reserve(buttons.size() + hotkey_buttons.size() + nav.size() + attribute_inputs.size() +
+                          collection_groups.size() + 17);
         const auto move = [&](HWND control, int x, int y, int width, int height, bool visible = true,
                               bool position_while_hidden = false) {
             const bool shown = (GetWindowLongPtrW(control, GWL_STYLE) & WS_VISIBLE) != 0;
@@ -773,6 +813,14 @@ struct Window {
         move(grant, w - 171, h - 114, 145, 37, items_page);
         move(item_receipt, content, h - 72, item_width, 22,
              items_page && GetWindowTextLengthW(item_receipt) > 0, items_page);
+        const bool collections_page = page == Page::collections;
+        const int detail_left = content + collection_sidebar_width + collection_gap;
+        const int detail_width = w - detail_left - 26;
+        for (std::size_t i = 0; i < collection_groups.size(); ++i)
+            move(collection_groups[i], content, 183 + static_cast<int>(i) * 46, collection_sidebar_width, 40,
+                 collections_page);
+        move(collection_filter, w - 146, 145, 120, 29, collections_page);
+        move(collection_list, detail_left, 211, detail_width, h - 291, collections_page);
 
         HDWP batch = BeginDeferWindowPos(static_cast<int>(positions.size()));
         for (const auto& pos : positions) {
@@ -791,6 +839,11 @@ struct Window {
                 ListView_SetColumnWidth(item_list, i, widths[i]);
                 item_columns[i] = widths[i];
             }
+        }
+        if (collections_page) {
+            const int name_width = sx(detail_width - collection_status_width) - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
+            ListView_SetColumnWidth(collection_list, 0, name_width);
+            ListView_SetColumnWidth(collection_list, 1, sx(collection_status_width) - 4);
         }
         publish_accessible_view();
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -871,6 +924,26 @@ struct Window {
                                                      : tr(L"选择一件物品", L"Select an item");
             text(dc, selection, bounds(content, h - 112, w - content - 307, 33), regular, item ? primary : muted);
             text(dc, tr(L"数量", L"Qty"), bounds(w - 279, h - 112, 38, 33), small, secondary);
+        } else if (page == Page::collections) {
+            const int detail_left = content + collection_sidebar_width + collection_gap;
+            const int detail_width = w - detail_left - 26;
+            text(dc, tr(L"成就进度", L"Achievement Progress"), bounds(content, 144, collection_sidebar_width, 30),
+                 medium, accent);
+            const auto& obtained = collection_result(selected_collection);
+            const bool complete = obtained && obtained->count() == collections[selected_collection].entries.size();
+            const wchar_t* heading_text = complete ? tr(L"已集齐", L"Complete")
+                                        : obtained && collection_missing_only ? tr(L"尚未收集", L"Missing")
+                                        : tr(L"收集清单", L"Checklist");
+            text(dc, heading_text, bounds(detail_left, 144, detail_width - 128, 30), medium, complete ? live : accent);
+            const RECT header = bounds(detail_left, 183, detail_width, 28);
+            fill(dc, header, rail);
+            stroke(dc, header, line_color);
+            const int scrollbar = MulDiv(GetSystemMetricsForDpi(SM_CXVSCROLL, dpi), USER_DEFAULT_SCREEN_DPI, dpi);
+            text(dc, tr(L"名称", L"Name"), bounds(detail_left + 6, 183, detail_width - collection_status_width - 20, 28),
+                 small, secondary);
+            text(dc, tr(L"状态", L"Status"), bounds(w - 25 - collection_status_width - scrollbar, 183, collection_status_width, 28),
+                 small, secondary);
+            text(dc, collection_note(), bounds(content, h - 78, w - content - 26, 26), small, secondary);
         } else {
             const int column_w = (w - content - 26 - 16) / 2;
             text(dc, info.first_column.get(language), bounds(content, 145, column_w, 35), medium, accent);
@@ -898,6 +971,17 @@ struct Window {
             if (selected) fill(dc, {rect.left, rect.top, rect.left + sx(3), rect.bottom}, accent);
             text(dc, pages[index].nav.get(language), {rect.left + sx(12), rect.top, rect.right - sx(6), rect.bottom},
                  language == Language::en ? english_nav : medium, selected ? accent : primary);
+        } else if (id >= collection_group_id && id < collection_group_id + static_cast<int>(collection_groups.size())) {
+            const auto group = static_cast<std::size_t>(id - collection_group_id);
+            const bool selected = group == selected_collection;
+            const auto& obtained = collection_result(group);
+            const bool complete = obtained && obtained->count() == collections[group].entries.size();
+            fill(dc, rect, selected ? accent_surface : hovered || pressed ? surface_hover : surface);
+            stroke(dc, rect, selected ? accent : line_color);
+            text(dc, collections[group].title.get(language), {rect.left + sx(10), rect.top, rect.right - sx(65), rect.bottom},
+                 language == Language::en ? english_nav : regular, selected ? accent : primary);
+            text(dc, collection_counts[group], {rect.right - sx(65), rect.top, rect.right - sx(9), rect.bottom},
+                 small, complete ? live : !obtained ? muted : secondary, DT_RIGHT);
         } else if (id >= action_id && id < action_id + static_cast<int>(buttons.size())) {
             const auto index = static_cast<std::size_t>(id - action_id);
             const Feature& feature = features[index];
@@ -953,6 +1037,64 @@ struct Window {
             DrawFocusRect(dc, &rect);
         }
         return true;
+    }
+
+    const CollectionEntries* collection_result(std::size_t group) const {
+        if (!collection_progress || !collection_progress->obtained[group]) return nullptr;
+        return &*collection_progress->obtained[group];
+    }
+
+    const wchar_t* collection_note() const {
+        if (!collection_progress)
+            return tr(L"载入游戏角色后可查看缺项。", L"Load a character to identify missing entries.");
+        if (!collection_result(selected_collection))
+            return tr(L"该项数据暂未读到，正在重试。", L"This collection could not be read. Retrying shortly.");
+        if (selected_collection == collection_index(Collection::infusions))
+            return tr(L"按铁匠处完成的质变记录统计。", L"Uses completed infusions recorded by the game.");
+        if (selected_collection == collection_index(Collection::gestures))
+            return tr(L"按当前角色已解锁的动作统计。", L"Uses the current character's unlocked gestures.");
+        return tr(L"按当前角色的随身背包与库存箱统计。", L"Counts the current character's inventory and storage box.");
+    }
+
+    void update_collection_view(bool reset_rows = false) {
+        for (std::size_t i = 0; i < collections.size(); ++i) {
+            const auto& definition = collections[i];
+            const auto* obtained = collection_result(i);
+            std::wstring count = obtained ? std::to_wstring(obtained->count()) : L"—";
+            count += L" / " + std::to_wstring(definition.entries.size());
+            if (reset_rows || collection_counts[i] != count) {
+                collection_counts[i] = std::move(count);
+                const std::wstring caption = std::wstring(definition.title.get(language)) + L"  " + collection_counts[i];
+                SetWindowTextW(collection_groups[i], caption.c_str());
+                InvalidateRect(collection_groups[i], nullptr, FALSE);
+            }
+        }
+
+        const auto* obtained = collection_result(selected_collection);
+        set_enabled(collection_filter, obtained != nullptr);
+        std::vector<std::size_t> rows;
+        const auto size = collections[selected_collection].entries.size();
+        rows.reserve(size);
+        for (std::size_t i = 0; i < size; ++i)
+            if (!collection_missing_only || !obtained || !obtained->test(i)) rows.push_back(i);
+        const auto old_size = collection_rows.size();
+        collection_rows = std::move(rows);
+        if (old_size != collection_rows.size()) {
+            ListView_SetItemCountEx(collection_list, static_cast<int>(collection_rows.size()),
+                                    LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
+        }
+        if (reset_rows && !collection_rows.empty()) {
+            ListView_SetItemState(collection_list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+            ListView_EnsureVisible(collection_list, 0, FALSE);
+        }
+        if (page == Page::collections) {
+            InvalidateRect(collection_list, nullptr, FALSE);
+            const RECT heading_area = bounds(rail_width + 26 + collection_sidebar_width + collection_gap, 144,
+                                             width() - rail_width - collection_sidebar_width - collection_gap - 52, 33);
+            const RECT note = bounds(rail_width + 26, height() - 78, width() - rail_width - 52, 26);
+            InvalidateRect(hwnd, &heading_area, FALSE);
+            InvalidateRect(hwnd, &note, FALSE);
+        }
     }
 
     static std::wstring_view display_name(const Item& item, Language language) {
@@ -1460,8 +1602,9 @@ struct Window {
         for (std::size_t i = 0; i < nav.size(); ++i) SetWindowTextW(nav[i], pages[i].nav.get(language));
         for (std::size_t i = 0; i < buttons.size(); ++i) update_feature_button(i);
         for (const int id : {unlock_id, language_id, grant_id, item_previous_page_id, item_next_page_id,
-                             hotkey_toggle_id, apply_attributes_id, github_id})
+                             hotkey_toggle_id, apply_attributes_id, github_id, collection_filter_id})
             SetDlgItemTextW(hwnd, id, button_text(id));
+        update_collection_view(true);
         update_hotkey_labels();
         update_search_prompt();
         update_attribute_prompts();
@@ -1562,13 +1705,18 @@ struct Window {
         if (app_work.valid()) return false;
         const bool sample_attributes = kind != AppWork::close &&
                                        (page == Page::stats || kind == AppWork::attributes || feedback.reset_attributes);
-        auto run = [application = &app, kind, operation = std::move(operation), sample_attributes] {
+        const auto now = GetTickCount64();
+        const auto visit = kind == AppWork::poll && page == Page::collections && now >= next_collection_sample
+            ? std::make_optional(collection_visit) : std::nullopt;
+        auto run = [application = &app, kind, operation = std::move(operation), sample_attributes, visit] {
             AppUpdate update;
             if (operation) update.result = operation(*application);
             else application->poll();
             if (kind == AppWork::grant) update.grant_pending = application->grant_pending();
             update.attributes_sampled = sample_attributes;
             if (sample_attributes) update.attributes = application->read_attributes();
+            update.collection_visit = visit;
+            if (visit) update.collections = application->read_collections();
             update.can_grant = application->can_grant();
             update.finished = item_timing::now();
             return update;
@@ -1583,6 +1731,7 @@ struct Window {
         app_work = std::move(result);
         app_work_kind = kind;
         feature_feedback = feedback;
+        if (visit) next_collection_sample = now + collection_sample_ms;
         return true;
     }
 
@@ -1659,6 +1808,11 @@ struct Window {
         if (update.attributes_sampled) {
             const bool refresh = kind == AppWork::attributes || feedback.reset_attributes;
             show_attributes(update.attributes, refresh && update.result && update.result->ok);
+        }
+        if (page == Page::collections && update.collection_visit == collection_visit &&
+            update.collections != collection_progress) {
+            collection_progress = std::move(update.collections);
+            update_collection_view();
         }
         if (update.result && kind != AppWork::grant)
             report(std::move(*update.result), feedback.input, feedback.integral);
@@ -1981,6 +2135,25 @@ struct Window {
     }
 
     LRESULT notify(NMHDR& header) {
+        if (header.hwndFrom == collection_list) {
+            if (header.code == LVN_ODFINDITEMW) return -1;
+            if (header.code == LVN_GETDISPINFOW) {
+                auto& info = reinterpret_cast<NMLVDISPINFOW&>(header).item;
+                if ((info.mask & LVIF_TEXT) && info.pszText && info.cchTextMax > 0 && info.iItem >= 0 &&
+                    static_cast<std::size_t>(info.iItem) < collection_rows.size()) {
+                    const auto row = collection_rows[static_cast<std::size_t>(info.iItem)];
+                    const auto* obtained = collection_result(selected_collection);
+                    const wchar_t* label = collections[selected_collection].entries[row].name.get(language);
+                    if (info.iSubItem == 1) {
+                        label = !obtained ? tr(L"待检测", L"Unknown")
+                                : obtained->test(row) ? tr(L"已收集", L"Collected")
+                                : tr(L"缺少", L"Missing");
+                    }
+                    lstrcpynW(info.pszText, label, info.cchTextMax);
+                }
+            }
+            return 0;
+        }
         if (header.hwndFrom != item_list) return 0;
         if (header.code == LVN_ODFINDITEMW) return -1;
         if (header.code == LVN_ENDSCROLL || header.code == LVN_ITEMCHANGED || header.code == LVN_ODSTATECHANGED)
@@ -2051,6 +2224,12 @@ struct Window {
                 update_item_page_buttons();
             }
             if (old_page == Page::stats) show_attributes(std::nullopt);
+            if (page == Page::collections) {
+                ++collection_visit;
+                next_collection_sample = 0;
+                collection_progress.reset();
+                update_collection_view(true);
+            }
             const bool first_open = page == Page::items && !items_opened;
             const auto open_start = first_open ? item_timing::now() : item_timing::Time{};
             if (first_open) {
@@ -2061,8 +2240,19 @@ struct Window {
             InvalidateRect(nav[static_cast<unsigned>(page)], nullptr, FALSE);
             layout();
             update_grant();
-            if (page == Page::stats && !app_work.valid() && !close_after_work) start_app_task();
+            if ((page == Page::stats || page == Page::collections) && !app_work.valid() && !close_after_work)
+                start_app_task();
             if (first_open) item_timing::mark("catalog.first_open.apply", open_start);
+        } else if (id >= collection_group_id && id < collection_group_id + static_cast<int>(collection_groups.size())) {
+            const auto group = static_cast<std::size_t>(id - collection_group_id);
+            if (page == Page::collections && selected_collection != group) {
+                selected_collection = group;
+                update_collection_view(true);
+            }
+        } else if (id == collection_filter_id && page == Page::collections) {
+            collection_missing_only = !collection_missing_only;
+            SetWindowTextW(collection_filter, button_text(collection_filter_id));
+            update_collection_view(true);
         } else if (id >= action_id && id < action_id + static_cast<int>(buttons.size())) {
             activate(static_cast<std::size_t>(id - action_id));
         } else if (id == grant_id) {

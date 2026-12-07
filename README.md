@@ -1,6 +1,6 @@
 # 黑暗之魂 III 修改器 - Beason | Dark Souls III Trainer
 
-Steam《黑暗之魂 III》的离线单人修改器。支持 Windows 10/11 x64、简体中文和英文。正式版为 **1.0**，适配 Steam 1.15.2（Build 10167187）。
+Steam《黑暗之魂 III》的离线单人修改器。支持 Windows 10/11 x64、简体中文和英文。正式版为 **1.1**，适配 Steam 1.15.2（Build 10167187）。
 
 > [!WARNING]
 > 请不要在联机模式下使用，可能导致游戏崩溃。
@@ -20,7 +20,7 @@ Steam《黑暗之魂 III》的离线单人修改器。支持 Windows 10/11 x64�
 </table>
 
 <details>
-<summary>其余三个页面 / More screens</summary>
+<summary>更多界面 / More screens</summary>
 
 <table>
   <tr><th>简体中文</th><th>English</th></tr>
@@ -58,14 +58,18 @@ Steam《黑暗之魂 III》的离线单人修改器。支持 Windows 10/11 x64�
 | 资源与传送 | 物品不减，普通掉落必出，无限魂与加魂，死亡不掉魂，保存位置、传送与撤销，角色动作速度 |
 | 角色属性 | 直接编辑九项基础属性，同步角色等级，属性加点与起始等级重置 |
 | 物品添加 | 按中英文名、类别和编号检索，选择数量后添加，按随身背包和库存箱的变化显示结果 |
+| 收集成就 | 查看戒指、魔法、咒术、奇迹、肢体动作与质变的进度和缺项，可切换显示完整清单 |
+
+「收集成就」在载入角色后自动刷新。戒指和三类法术按随身背包和库存箱统计，动作和质变按游戏记录统计。清单按本体成就要求整理。 [Steam 成就](https://steamcommunity.com/stats/374320/achievements/?l=schinese) · [本体收集清单](https://zkjellberg.github.io/dark-souls-3-cheat-sheet/)
 
 ## English
 
 An offline single-player trainer for Steam Dark Souls III (Build 10167187) on Windows x64. Start the game offline, load a character, open `DarkSouls3Trainer-Beason.exe`, then enable offline mods. The language button and editable hotkeys are available in both languages.
 
+The Collections page tracks rings, sorceries, pyromancies, miracles, gestures and infusions. It shows the missing entries for each base-game achievement and updates as you play.
 ## 构建 / Build
 
-在 Windows x64 安装 Zig 0.15.2，并在项目根目录运行下列命令。正式版 EXE 位于 `artifacts/1.0/win-x64/`。
+在 Windows x64 安装 Zig 0.15.2，并在项目根目录运行下列命令。正式版 EXE 位于 `artifacts/1.1/win-x64/`。
 
 ```powershell
 pwsh -File ./tools/Build.ps1 -RunChecks

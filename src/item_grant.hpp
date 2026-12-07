@@ -31,6 +31,8 @@ struct GrantActor {
 
 std::optional<InventoryCount> read_inventory_count(const Process& process, std::uintptr_t attributes,
                                                    std::uint32_t item_id);
+std::optional<std::vector<std::uint32_t>> read_collection_inventory(const Process& process,
+                                                                    std::uintptr_t attributes);
 bool same_inventory_context(const InventoryCount& before, const InventoryCount& after);
 std::optional<InventoryDelta> verify_inventory_delta(const InventoryCount& before, const InventoryCount& after,
                                                       int requested);

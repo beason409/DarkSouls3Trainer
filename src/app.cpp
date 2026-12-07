@@ -1019,6 +1019,17 @@ std::optional<AttributeSnapshot> App::read_attributes() const {
     return snapshot;
 }
 
+std::optional<CollectionProgress> App::read_collections() const {
+    const auto& s = *state_;
+    if (!s.supported || !s.process.alive()) return std::nullopt;
+    const auto current = s.character();
+    if (!current.valid() || s.process.read<int>(current.stats + 0xd8).value_or(0) <= 0) return std::nullopt;
+    auto progress = read_collection_progress(s.process, current.attributes);
+    if (s.character() != current || s.process.read<int>(current.stats + 0xd8).value_or(0) <= 0)
+        return std::nullopt;
+    return progress;
+}
+
 Result App::edit_attributes(const AttributeChanges& changes) {
     poll();
     auto& s = *state_;
@@ -1109,6 +1120,14 @@ int App::run_probe() const {
                 counts ? "verified" : "unverified", stats && level_from_stats(*stats) == stats->back() ? "verified" : "unverified",
                 s.immunity_verified ? "verified" : "unverified", s.catalog.size(),
                 drops ? drops->empty_weights.size() : 0, s.process.writer() ? "present" : "absent");
+    const auto progress = read_collections();
+    for (std::size_t group = 0; group < collections.size(); ++group) {
+        const auto& collection = collections[group];
+        std::printf("collection_%s=", collection.key);
+        if (progress && progress->obtained[group])
+            std::printf("%zu/%zu\n", progress->obtained[group]->count(), collection.entries.size());
+        else std::printf("unavailable/%zu\n", collection.entries.size());
+    }
     return s.supported && !s.catalog.empty() ? 0 : 1;
 }
 

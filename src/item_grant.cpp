@@ -339,6 +339,49 @@ std::optional<InventoryCount> read_inventory_count(const Process& process, std::
     return InventoryCount{attributes, carried, storage, *carried_count, *stored_count, manager, item_id};
 }
 
+std::optional<std::vector<std::uint32_t>> read_collection_inventory(const Process& process,
+                                                                    std::uintptr_t attributes) {
+    const auto manager_slot = process.base() + profile::game_data;
+    const auto manager = process.ptr(manager_slot);
+    if (!manager || process.ptr(manager + 0x10) != attributes) return std::nullopt;
+
+    const auto carried = attributes + carried_inventory_offset;
+    const auto storage = process.ptr(attributes + storage_inventory_offset);
+    const auto carried_layout = inventory_layout(process, carried);
+    const auto storage_layout = inventory_layout(process, storage);
+    if (!carried_layout || !storage_layout) return std::nullopt;
+
+    std::vector<InventoryEntry> entries;
+    std::vector<std::uint32_t> items, recheck;
+    const auto collect = [&](std::vector<std::uint32_t>& ids) {
+        for (const auto& layout : {*carried_layout, *storage_layout}) {
+            const std::array banks{std::pair{layout.first_bank, layout.first_count},
+                                   std::pair{layout.second_bank, layout.second_count}};
+            for (const auto& [bank, count] : banks) {
+                if (!count) continue;
+                entries.resize(count);
+                if (!process.read_bytes(bank, entries.data(), count * sizeof(InventoryEntry))) return false;
+                for (const auto& entry : entries) {
+                    // Rings and spell goods use distinct IDs. Other inventory kinds are irrelevant.
+                    const auto kind = entry.item_id >> 28;
+                    if (!entry.handle || (kind != 2 && kind != 4) || !valid_item_id(entry.item_id)) continue;
+                    if (kind == 4 && (!entry.quantity || entry.quantity > inventory_quantity_limit)) continue;
+                    ids.push_back(entry.item_id);
+                }
+            }
+        }
+        std::ranges::sort(ids);
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        return true;
+    };
+    if (!collect(items) || !collect(recheck) || items != recheck ||
+        inventory_layout(process, carried) != carried_layout || inventory_layout(process, storage) != storage_layout ||
+        process.ptr(attributes + storage_inventory_offset) != storage || process.ptr(manager + 0x10) != attributes ||
+        process.ptr(manager_slot) != manager)
+        return std::nullopt;
+    return items;
+}
+
 bool same_inventory_context(const InventoryCount& before, const InventoryCount& after) {
     return before.manager && before.manager == after.manager && before.attributes == after.attributes &&
            before.carried_context == after.carried_context && before.storage_context == after.storage_context &&

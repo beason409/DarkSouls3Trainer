@@ -22,6 +22,9 @@ src/app.manifest
 src/app.rc
 src/catalog_accessibility.cpp
 src/catalog_accessibility.hpp
+src/collection_catalog.inc
+src/collection_progress.cpp
+src/collection_progress.hpp
 src/drop_lots.cpp
 src/drop_lots.hpp
 src/game_params.hpp

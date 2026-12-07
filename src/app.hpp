@@ -1,5 +1,6 @@
 #pragma once
 
+#include "collection_progress.hpp"
 #include "localization.hpp"
 
 #include <array>
@@ -85,6 +86,7 @@ public:
     Result unlock();
     Result invoke(Action action, double value = 0);
     std::optional<AttributeSnapshot> read_attributes() const;
+    std::optional<CollectionProgress> read_collections() const;
     Result edit_attributes(const AttributeChanges& changes);
     Result grant(const Item& item, int quantity);
     std::optional<Result> take_grant_receipt();

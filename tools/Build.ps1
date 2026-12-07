@@ -61,7 +61,7 @@ function Switch-DebugDirectory([string]$Candidate, [string]$Destination, [string
 $source = Join-Path $project 'src'
 $assets = Join-Path $project 'assets'
 $output = if ($DebugBuild) { Join-Path $project 'artifacts/debug/win-x64' }
-          else { Join-Path $project 'artifacts/1.0/win-x64' }
+          else { Join-Path $project 'artifacts/1.1/win-x64' }
 $build = Join-Path $project 'artifacts/build'
 $switchLock = $null
 $compileOutput = $output
