@@ -22,12 +22,16 @@ src/app.manifest
 src/app.rc
 src/catalog_accessibility.cpp
 src/catalog_accessibility.hpp
+src/code_patch.hpp
 src/collection_catalog.inc
 src/collection_progress.cpp
 src/collection_progress.hpp
 src/drop_lots.cpp
 src/drop_lots.hpp
 src/game_params.hpp
+src/hit_protection.cpp
+src/hit_protection.hpp
+src/hit_protection_stub.S
 src/hotkeys.cpp
 src/hotkeys.hpp
 src/item_grant.cpp
@@ -48,6 +52,7 @@ src/window.cpp
 src/window.hpp
 tools/Build.ps1
 tools/Check-Publish.ps1
+tools/HitProtectionFixture.cpp
 tools/OverrideChecks.cpp
 tools/StatusImmunityFixture.cpp
 tools/SummarizeItemTiming.ps1

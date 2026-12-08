@@ -165,6 +165,7 @@ constexpr Feature features[] = {
     {Action::faith, Page::stats, 1, 3, {L"信仰 +5", L"Faith +5"}, {VK_NUMPAD8, MOD_CONTROL}, false},
     {Action::luck, Page::stats, 1, 4, {L"运气 +5", L"Luck +5"}, {VK_NUMPAD9, MOD_CONTROL}, false},
     {Action::reset_level, Page::stats, 0, 4, {L"重置等级", L"Reset Level"}, {VK_NUMPAD0, MOD_CONTROL}, false},
+    {Action::god_mode, Page::combat, 1, 4, {L"无敌模式", L"God Mode"}, {VK_NUMPAD6, MOD_ALT}, true},
 };
 
 constexpr std::size_t pause_hotkey_index = std::size(features);

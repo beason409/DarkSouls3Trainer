@@ -20,7 +20,7 @@ enum class Action {
     souls_unlimited, souls_add, one_hit, position_save, position_warp,
     position_undo, speed, souls_keep, status_immunity, terrain_immunity, enemy_freeze,
     vigor, attunement, endurance, vitality, strength, dexterity, intelligence,
-    faith, luck, reset_level, edit_attributes, count
+    faith, luck, reset_level, edit_attributes, god_mode, count
 };
 
 constexpr bool is_attribute(Action action) { return action >= Action::vigor && action <= Action::luck; }

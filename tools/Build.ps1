@@ -105,7 +105,8 @@ try {
     } else {
         $compilation += @('-O2', '-g0', '-s')
     }
-    $sources = @(Get-ChildItem -LiteralPath $source -Filter '*.cpp' -File | Sort-Object Name | ForEach-Object FullName)
+    $sources = @(Get-ChildItem -LiteralPath $source -File | Where-Object Extension -In '.cpp','.S' |
+        Sort-Object Name | ForEach-Object FullName)
     $libraries = @('-luser32', '-lgdi32', '-lcomctl32', '-ldwmapi', '-lbcrypt', '-lshell32', '-lole32',
                    '-loleaut32', '-luiautomationcore', '-ladvapi32')
     Invoke-Zig ($compilation + $sources + @($resource) + $libraries + @('-o', $staged))
@@ -116,6 +117,13 @@ try {
                      (Join-Path $PSScriptRoot 'OverrideChecks.cpp'), '-o', $checks)
         & $checks
         if ($LASTEXITCODE -ne 0) { throw 'Override checks failed.' }
+        $hitChecks = Join-Path $build 'Ds3HitProtectionChecks.exe'
+        Invoke-Zig @('c++', '-target', 'x86_64-windows-gnu', '-std=c++20', '-O2', '-g0', '-static', '-s',
+                     '-Wall', '-Wextra', '-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX',
+                     (Join-Path $PSScriptRoot 'HitProtectionFixture.cpp'),
+                     (Join-Path $source 'hit_protection_stub.S'), '-o', $hitChecks)
+        & $hitChecks
+        if ($LASTEXITCODE -ne 0) { throw 'God Mode hit dispatch checks failed.' }
     }
     if ($DebugBuild) {
         if (!(Test-Path -LiteralPath $symbols -PathType Leaf)) { throw 'Debug symbols were not generated.' }

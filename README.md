@@ -54,7 +54,7 @@ Steam《黑暗之魂 III》的离线单人修改器。支持 Windows 10/11 x64�
 
 | 页面 | 功能 |
 | --- | --- |
-| 生存与战斗 | 无限生命、专注和体力，负重清零，无限装备耐久，一击必杀，免疫异常状态与地形影响，敌人保持待机 |
+| 生存与战斗 | 无敌模式（源码版）、无限生命、专注和体力，负重清零，无限装备耐久，一击必杀，免疫异常状态与地形影响，敌人保持待机 |
 | 资源与传送 | 物品不减，普通掉落必出，无限魂与加魂，死亡不掉魂，保存位置、传送与撤销，角色动作速度 |
 | 角色属性 | 直接编辑九项基础属性，同步角色等级，属性加点与起始等级重置 |
 | 物品添加 | 按中英文名、类别和编号检索，选择数量后添加，按随身背包和库存箱的变化显示结果 |
@@ -62,11 +62,15 @@ Steam《黑暗之魂 III》的离线单人修改器。支持 Windows 10/11 x64�
 
 「收集成就」在载入角色后自动刷新。戒指和三类法术按随身背包和库存箱统计，动作和质变按游戏记录统计。清单按本体成就要求整理。 [Steam 成就](https://steamcommunity.com/stats/374320/achievements/?l=schinese) · [本体收集清单](https://zkjellberg.github.io/dark-souls-3-cheat-sheet/)
 
+「无敌模式」拦截打向当前角色的外来命中，并启用生命、体力、异常状态和地形保护。关闭无敌后，单独启用的保护仍会生效。
+
 ## English
 
 An offline single-player trainer for Steam Dark Souls III (Build 10167187) on Windows x64. Start the game offline, load a character, open `DarkSouls3Trainer-Beason.exe`, then enable offline mods. The language button and editable hotkeys are available in both languages.
 
 The Collections page tracks rings, sorceries, pyromancies, miracles, gestures and infusions. It shows the missing entries for each base-game achievement and updates as you play.
+
+God Mode is available in the source build. It blocks incoming hits and applies health, stamina, status and terrain protection to the current character.
 ## 构建 / Build
 
 在 Windows x64 安装 Zig 0.15.2，并在项目根目录运行下列命令。正式版 EXE 位于 `artifacts/1.1/win-x64/`。

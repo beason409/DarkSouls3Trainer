@@ -66,6 +66,22 @@ int main() {
     check(journal.release(mem, Action::health, [](const auto&) { return Ownership::detached; }) && mem.bytes[1] == 0x04,
           "new actor is never restored from the old snapshot");
 
+    constexpr WriteField no_damage{1, damage.owner, 0x02, 1};
+    constexpr WriteField standalone_health{1, damage.owner, 0x04, 1};
+    mem.bytes[1] = 0x80;
+    check(journal.acquire(mem, Action::god_mode, no_damage, 0x02) && mem.bytes[1] == 0x82,
+          "God Mode owns damage protection independently of the other health flag");
+    check(journal.acquire(mem, Action::health, no_damage, 0x02) &&
+          journal.acquire(mem, Action::health, standalone_health, 0x04) && mem.bytes[1] == 0x86,
+          "God Mode and Infinite Health share their damage flag");
+    check(journal.release(mem, Action::god_mode, current) && mem.bytes[1] == 0x86,
+          "Turning off God Mode preserves standalone health protection");
+    check(journal.acquire(mem, Action::god_mode, no_damage, 0x02) &&
+          journal.release(mem, Action::health, current) && mem.bytes[1] == 0x82,
+          "Turning off Infinite Health preserves the God Mode claim");
+    check(journal.release(mem, Action::god_mode, current) && mem.bytes[1] == 0x80 && journal.empty(),
+          "The last damage claim restores the original bits");
+
     constexpr WriteField wallet{4, {ds3::OwnerKind::attributes, 4, 3, 4}, UINT32_MAX, 4};
     check(!journal.acquire(mem, Action::souls_add, wallet, 500, 1), "failed expected-value check cannot write");
     check(journal.acquire(mem, Action::souls_add, wallet, 500, 0), "apply checked persistent edit");

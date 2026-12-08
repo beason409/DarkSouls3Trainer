@@ -15,7 +15,8 @@ constexpr wchar_t settings_path[] = L"Software\\DarkSouls3Trainer\\IsolatedHotke
 #else
 constexpr wchar_t settings_path[] = L"Software\\DarkSouls3Trainer";
 #endif
-constexpr wchar_t settings_name[] = L"HotkeysV2";
+constexpr wchar_t settings_name[] = L"HotkeysV3";
+constexpr wchar_t previous_settings_name[] = L"HotkeysV2";
 constexpr wchar_t legacy_settings_name[] = L"HotkeysV1";
 constexpr UINT modifier_mask = MOD_CONTROL | MOD_ALT | MOD_SHIFT;
 
@@ -109,15 +110,27 @@ std::wstring hotkey_name(Hotkey hotkey, Language language) {
 
 void load_hotkeys(std::span<Hotkey> bindings) {
     if (read_bindings(settings_name, bindings)) return;
-    // Retain the former poison binding for the combined action, then skip bleed, frost and curse.
-    std::array<Hotkey, 31> legacy{};
-    constexpr std::size_t terrain_slot = 16;
-    constexpr std::size_t old_enemy_freeze_slot = 19;
-    if (bindings.size() != terrain_slot + 1 + legacy.size() - old_enemy_freeze_slot ||
-        !read_bindings(legacy_settings_name, legacy)) return;
-    std::copy_n(legacy.begin(), terrain_slot, bindings.begin());
-    std::copy(legacy.begin() + old_enemy_freeze_slot, legacy.end(), bindings.begin() + terrain_slot + 1);
-    if (bindings[terrain_slot].key && std::ranges::count(bindings, bindings[terrain_slot]) > 1) bindings[terrain_slot] = {};
+
+    std::array<Hotkey, 29> previous{};
+    if (bindings.size() != previous.size() + 1) return;
+    if (!read_bindings(previous_settings_name, previous)) {
+        // Keep the former poison binding for combined status immunity.
+        std::array<Hotkey, 31> legacy{};
+        constexpr std::size_t terrain_slot = 16;
+        constexpr std::size_t old_enemy_freeze_slot = 19;
+        if (!read_bindings(legacy_settings_name, legacy)) return;
+        std::copy_n(legacy.begin(), terrain_slot, previous.begin());
+        std::copy(legacy.begin() + old_enemy_freeze_slot, legacy.end(), previous.begin() + terrain_slot + 1);
+        previous[terrain_slot] = bindings[terrain_slot];
+        if (previous[terrain_slot].key && std::ranges::count(previous, previous[terrain_slot]) > 1)
+            previous[terrain_slot] = {};
+    }
+
+    // God Mode is the last feature. The pause shortcut still follows all features.
+    std::copy_n(previous.begin(), previous.size() - 1, bindings.begin());
+    bindings.back() = previous.back();
+    auto& god_mode = bindings[previous.size() - 1];
+    if (god_mode.key && std::ranges::count(bindings, god_mode) > 1) god_mode = {};
 }
 
 bool save_hotkeys(std::span<const Hotkey> bindings) {

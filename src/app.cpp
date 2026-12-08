@@ -1,5 +1,6 @@
 #include "app.hpp"
 #include "drop_lots.hpp"
+#include "hit_protection.hpp"
 #include "item_grant.hpp"
 #include "item_timing.hpp"
 #include "override_journal.hpp"
@@ -27,9 +28,15 @@ namespace {
 constexpr std::size_t action_count = static_cast<std::size_t>(Action::count);
 constexpr std::size_t index(Action action) { return static_cast<std::size_t>(action); }
 constexpr bool continuous_action(Action action) {
-    return action >= Action::health && action <= Action::enemy_freeze && action != Action::souls_add &&
-           (action < Action::position_save || action > Action::position_undo);
+    return action == Action::god_mode ||
+           (action >= Action::health && action <= Action::enemy_freeze && action != Action::souls_add &&
+            (action < Action::position_save || action > Action::position_undo));
 }
+constexpr std::array god_mode_components{
+    Action::terrain_immunity, Action::status_immunity, Action::stamina,
+};
+constexpr unsigned meter_flags_offset = 0x1c0;
+constexpr std::uint8_t no_damage_mask = 0x02;
 constexpr int soul_cap = 999999999;
 constexpr int infinite_wallet = 99999999;
 constexpr int level_max = attribute_max * static_cast<int>(attribute_count) - 89;
@@ -185,7 +192,7 @@ struct App::State {
     Process process;
     Status status;
     std::vector<Item> catalog;
-    bool supported{}, backed_up{}, immunity_verified{}, immunity_uncertain{};
+    bool supported{}, backed_up{}, immunity_verified{}, immunity_uncertain{}, hit_protection_verified{};
     bool writer_authorized{};
     LocalizedText soul_backup_failure;
     ULONGLONG next_scan{};
@@ -197,6 +204,7 @@ struct App::State {
     std::array<ULONGLONG, action_count> next_attempt{};
     OverrideJournal journal;
     StatusImmunity immunity;
+    HitProtection hit_protection;
     bool immunity_applied{};
     std::uintptr_t active_drop_table{};
     std::uintptr_t active_terrain_table{};
@@ -227,6 +235,8 @@ struct App::State {
     bool apply(Action action, const Character& current, double value);
     bool apply_drop_rate();
     bool apply_terrain_immunity(const Character& current);
+    bool apply_god_mode(const Character& current);
+    void refill_meter(const Character& current, unsigned offset);
     bool undo_changes(Action action);
     bool recover_inactive();
     void suspend_session();
@@ -414,8 +424,16 @@ bool App::State::undo_changes(Action action) {
 bool App::State::recover_inactive() {
     auto& status_active = active[index(Action::status_immunity)];
     if (immunity_uncertain) status_active = false;
+    auto& god_mode_active = active[index(Action::god_mode)];
+    if (god_mode_active && std::ranges::any_of(god_mode_components, [&](Action action) { return !active[index(action)]; }))
+        god_mode_active = false;
+    if (!god_mode_active) {
+        for (const auto action : god_mode_components)
+            if (!requests[index(action)]) active[index(action)] = false;
+    }
+    const bool hit_pending = !god_mode_active && hit_protection.owned();
     const bool immunity_pending = immunity_uncertain || status_active != immunity_applied || (!status_active && immunity.owned());
-    if (!immunity_pending) {
+    if (!hit_pending && !immunity_pending) {
         if (journal.empty()) return true;
         bool journal_pending = false;
         for (std::size_t i = 0; i < action_count && !journal_pending; ++i)
@@ -424,8 +442,11 @@ bool App::State::recover_inactive() {
     }
     if (!process.alive() || !offline()) return false;
     if (!process.writer() && !process.allow_writes()) return false;
-    bool recovered = !immunity_pending || sync_immunity(character(), status_active);
-    if (!recovered) status_active = false;
+    bool recovered = !hit_pending || hit_protection.clear();
+    if (immunity_pending && !sync_immunity(character(), status_active)) {
+        status_active = false;
+        recovered = false;
+    }
     // An action can share a field with another action that is still active.
     for (std::size_t i = 0; i < action_count; ++i) {
         if (!active[i] && !undo_changes(static_cast<Action>(i))) recovered = false;
@@ -491,6 +512,31 @@ bool App::State::apply_terrain_immunity(const Character& current) {
     return true;
 }
 
+bool App::State::apply_god_mode(const Character& current) {
+    if (!hit_protection_verified || !immunity_verified || !HitProtection::verify(process)) return false;
+    for (const auto component : god_mode_components) {
+        auto& applied = active[index(component)];
+        if (!applied) applied = apply(component, current, 0);
+        if (!applied) return false;
+    }
+    // Share the native damage protection with Infinite Health while preserving
+    // the game's own death handling and scripted invulnerability settings.
+    const WriteOwner owner{OwnerKind::stats, current.stats, current.player, current.attributes};
+    if (!same_ready_actor(current) ||
+        !change(Action::god_mode, {current.stats + meter_flags_offset, owner, no_damage_mask, 1}, no_damage_mask) ||
+        !hit_protection.install(process, current.player))
+        return false;
+    refill_meter(current, 0xd8);
+    return true;
+}
+
+void App::State::refill_meter(const Character& current, unsigned offset) {
+    const auto now = process.read<int>(current.stats + offset);
+    const auto maximum = process.read<int>(current.stats + offset + 4);
+    if (now && maximum && *now >= 0 && *now < *maximum && *maximum <= 100000 && same_ready_actor(current))
+        process.write(current.stats + offset, *maximum);
+}
+
 bool App::State::apply(Action action, const Character& current, double value) {
     if (!same_ready_actor(current)) return false;
     const auto flag = [&](std::uintptr_t address, std::uint8_t mask, OwnerKind kind, std::uintptr_t object) {
@@ -499,24 +545,20 @@ bool App::State::apply(Action action, const Character& current, double value) {
     const auto debug = [&](unsigned offset) {
         return change(action, {at(profile::debug_flags + offset), {OwnerKind::image}, 0xff, 1}, 1);
     };
-    const auto fill = [&](unsigned offset) {
-        const auto now = process.read<int>(current.stats + offset);
-        const auto maximum = process.read<int>(current.stats + offset + 4);
-        if (now && maximum && *now >= 0 && *now < *maximum && *maximum <= 100000 && same_ready_actor(current))
-            process.write(current.stats + offset, *maximum);
-    };
+    const auto stats_flags = current.stats + meter_flags_offset;
     switch (action) {
         case Action::health:
-            if (!flag(current.stats + 0x1c0, 0x06, OwnerKind::stats, current.stats)) return false;
-            if (process.read<int>(current.stats + 0xd8).value_or(0) > 0) fill(0xd8);
+            if (!flag(stats_flags, no_damage_mask, OwnerKind::stats, current.stats) ||
+                !flag(stats_flags, 0x04, OwnerKind::stats, current.stats)) return false;
+            if (process.read<int>(current.stats + 0xd8).value_or(0) > 0) refill_meter(current, 0xd8);
             return true;
         case Action::focus:
-            if (!flag(current.stats + 0x1c0, 0x20, OwnerKind::stats, current.stats)) return false;
-            fill(0xe4);
+            if (!flag(stats_flags, 0x20, OwnerKind::stats, current.stats)) return false;
+            refill_meter(current, 0xe4);
             return true;
         case Action::stamina:
-            if (!flag(current.stats + 0x1c0, 0x10, OwnerKind::stats, current.stats)) return false;
-            fill(0xf0);
+            if (!flag(stats_flags, 0x10, OwnerKind::stats, current.stats)) return false;
+            refill_meter(current, 0xf0);
             return true;
         case Action::items_unlimited:
             return flag(current.player + 0x1eea, 0x08, OwnerKind::player, current.player) && debug(4);
@@ -530,6 +572,7 @@ bool App::State::apply(Action action, const Character& current, double value) {
                    debug(profile::debug_no_enemy_move);
         case Action::status_immunity: return immunity_verified && sync_immunity(current, true);
         case Action::terrain_immunity: return apply_terrain_immunity(current);
+        case Action::god_mode: return apply_god_mode(current);
         case Action::souls_keep: return patch(action, profile::souls_keep);
         case Action::speed: {
             if (!current.behavior || process.read<std::uint64_t>(at(profile::animation_rate_read)) != profile::animation_rate_instruction)
@@ -768,6 +811,7 @@ void App::poll() {
             s.process.close();
             s.journal.clear();
             s.immunity.abandon_exited();
+            s.hit_protection.abandon_exited();
             s.immunity_applied = false;
             s.immunity_uncertain = false;
             if (s.pending_grant) {
@@ -789,7 +833,7 @@ void App::poll() {
         s.status = {false, false, 0, armed
             ? LocalizedText{L"修改模式已启用，等待游戏启动。", L"Offline mods are enabled. Waiting for the game to start."}
             : LocalizedText{L"等待 DARK SOULS III 运行", L"Waiting for DARK SOULS III"}, armed};
-        s.supported = s.backed_up = s.immunity_verified = false;
+        s.supported = s.backed_up = s.immunity_verified = s.hit_protection_verified = false;
         const auto pid = Process::find();
         if (!pid) return;
         s.status = {true, false, pid, LocalizedText{
@@ -801,6 +845,7 @@ void App::poll() {
         }
         s.supported = verify_image(s.process.path()) && s.patches_match();
         s.immunity_verified = s.supported && StatusImmunity::verify(s.process);
+        s.hit_protection_verified = s.supported && HitProtection::verify(s.process);
     }
 
     if (!s.supported) {
@@ -929,12 +974,13 @@ void App::poll() {
 const Status& App::status() const { return state_->status; }
 const std::vector<Item>& App::items() const { return state_->catalog; }
 bool App::requested(Action action) const { return index(action) < action_count && state_->requests[index(action)].has_value(); }
-bool App::enabled(Action action) const { return index(action) < action_count && state_->active[index(action)]; }
+bool App::enabled(Action action) const { return requested(action) && state_->active[index(action)]; }
 
 bool App::available(Action action) const {
     const auto& s = *state_;
     if (index(action) >= action_count || action == Action::edit_attributes) return false;
     if (requested(action)) return true;
+    if (action == Action::god_mode) return !s.status.writable || (s.hit_protection_verified && s.immunity_verified);
     if (continuous_action(action)) return !s.status.writable || action != Action::status_immunity || s.immunity_verified;
     if (!s.status.writable) return false;
     if (action == Action::position_warp) return s.saved.has_value();
@@ -965,10 +1011,15 @@ Result App::invoke(Action action, double value) {
     auto& s = *state_;
     if (!available(action)) return {false, LocalizedText{L"当前操作尚未就绪。", L"This action is not available yet."}};
     const auto i = index(action);
+    const bool covered_by_god_mode = s.active[index(Action::god_mode)] &&
+                                     std::ranges::find(god_mode_components, action) != god_mode_components.end();
     if (s.requests[i]) {
         s.requests[i].reset();
-        s.active[i] = false;
         s.next_attempt[i] = 0;
+        if (covered_by_god_mode)
+            return {true, {L"已关闭单独开关。无敌模式仍提供这项保护。",
+                           L"Standalone switch off. God Mode still provides this protection."}};
+        s.active[i] = false;
         if (action == Action::souls_unlimited) s.soul_backup_failure.clear();
         if (!s.undo_changes(action) || !s.recover_inactive())
             return {false, LocalizedText{
@@ -986,6 +1037,9 @@ Result App::invoke(Action action, double value) {
         }
         s.requests[i] = value;
         s.next_attempt[i] = 0;
+        if (covered_by_god_mode)
+            return {true, {L"已单独启用。关闭无敌模式后仍会生效。",
+                           L"Enabled independently. It will stay active when God Mode is turned off."}};
         const auto message = !s.status.armed
             ? LocalizedText{L"已预选。点击「启用离线修改」后等待应用。", L"Preset selected. Click Enable Offline Mods to apply it when ready."}
             : s.status.writable
@@ -1120,6 +1174,7 @@ int App::run_probe() const {
                 counts ? "verified" : "unverified", stats && level_from_stats(*stats) == stats->back() ? "verified" : "unverified",
                 s.immunity_verified ? "verified" : "unverified", s.catalog.size(),
                 drops ? drops->empty_weights.size() : 0, s.process.writer() ? "present" : "absent");
+    std::printf("hit_protection_entry=%s\n", s.hit_protection_verified ? "verified" : "unverified");
     const auto progress = read_collections();
     for (std::size_t group = 0; group < collections.size(); ++group) {
         const auto& collection = collections[group];
