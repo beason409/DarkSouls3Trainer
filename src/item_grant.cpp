@@ -1,11 +1,16 @@
 #include "item_grant.hpp"
+#include "code_patch.hpp"
+#include "gesture_unlock.hpp"
+#include "inventory_sale.hpp"
 #include "item_timing.hpp"
 #include "process.hpp"
 #include "profile.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cstddef>
+#include <map>
 #include <mutex>
 #include <set>
 #include <utility>
@@ -23,7 +28,6 @@ constexpr std::array<std::uint8_t, 16> addable_quantity_prologue{
 constexpr std::size_t parameters_offset = 0x100;
 constexpr DWORD grant_wait_ms = 1500;
 constexpr DWORD context_changed = MAXDWORD;
-constexpr std::uintptr_t carried_inventory_offset = 0x3d0;
 constexpr std::uintptr_t storage_inventory_offset = 0x7b0;
 constexpr std::uint32_t inventory_entry_limit = 8192;
 constexpr int inventory_quantity_limit = 999999;
@@ -37,13 +41,6 @@ struct InventoryHeader {
     std::uintptr_t first_bank;
     std::array<std::byte, 0x28> reserved3;
     std::uint32_t last_index;
-};
-
-struct InventoryEntry {
-    std::uint32_t handle;
-    std::uint32_t item_id;
-    std::uint32_t quantity;
-    std::uint32_t display_order;
 };
 
 static_assert(offsetof(InventoryHeader, split) == 0x24);
@@ -174,18 +171,18 @@ constexpr std::array<std::uint8_t, 212> grant_worker{
 
 static_assert(grant_worker.size() < parameters_offset);
 
-struct PendingGrants {
+struct PendingInventoryOperations {
     std::mutex mutex;
     std::set<DWORD> processes;
 };
 
-const std::shared_ptr<PendingGrants>& pending_grants() {
-    static const auto registry = std::make_shared<PendingGrants>();
+const std::shared_ptr<PendingInventoryOperations>& pending_inventory_operations() {
+    static const auto registry = std::make_shared<PendingInventoryOperations>();
     return registry;
 }
 
 struct Invocation {
-    Invocation(DWORD process_id, std::shared_ptr<PendingGrants> registry)
+    Invocation(DWORD process_id, std::shared_ptr<PendingInventoryOperations> registry)
         : pid(process_id), pending(std::move(registry)) {}
 
     ~Invocation() {
@@ -217,7 +214,7 @@ struct Invocation {
 
 private:
     DWORD pid;
-    std::shared_ptr<PendingGrants> pending;
+    std::shared_ptr<PendingInventoryOperations> pending;
     bool registered{};
 };
 
@@ -304,6 +301,195 @@ bool write(HANDLE process, void* address, const void* data, std::size_t size) {
     return WriteProcessMemory(process, address, data, size, &written) && written == size;
 }
 
+// The same functions called by the 1.15.2 merchant's sale handler.
+struct SaleEntryPoint {
+    std::uintptr_t offset;
+    std::array<std::uint8_t, 16> bytes;
+};
+
+constexpr SaleEntryPoint sale_slot{0x58e5c0, {
+    0x40, 0x57, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x81, 0x88, 0, 0, 0, 0x33, 0xff, 0xff, 0xc0}};
+constexpr SaleEntryPoint sale_price{0x638600, {
+    0x48, 0x89, 0x5c, 0x24, 8, 0x48, 0x89, 0x74, 0x24, 0x10, 0x48, 0x89, 0x7c, 0x24, 0x18, 0x55}};
+constexpr SaleEntryPoint sale_allowed{0x63f130, {
+    0x48, 0x89, 0x5c, 0x24, 8, 0x48, 0x89, 0x7c, 0x24, 0x10, 0x55, 0x48, 0x8b, 0xec, 0x48, 0x83}};
+constexpr SaleEntryPoint sale_slot_status{0x586460, {
+    0x40, 0x53, 0x55, 0x57, 0x48, 0x83, 0xec, 0x20, 0x41, 0x8b, 0xd8, 0x8b, 0xea, 0x48, 0x8b, 0xf9}};
+constexpr SaleEntryPoint sale_adjust{0x5804b0, {
+    0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x10, 0x44, 0x88, 0x48, 0x20, 0x44, 0x89, 0x40, 0x18, 0x55}};
+constexpr SaleEntryPoint sale_wallet{0x465ee0, {
+    0x89, 0x54, 0x24, 0x10, 0xc7, 0x44, 0x24, 8, 0, 0, 0, 0, 0x85, 0xd2, 0x79, 0x0b}};
+
+extern "C" {
+extern const std::uint8_t Ds3InventorySaleStart[], Ds3InventorySaleEnd[];
+extern const std::uint8_t Ds3GestureBridgeStart[], Ds3GestureBridgeControl[], Ds3GestureBridgeEnd[];
+}
+
+constexpr std::uintptr_t inventory_flush = 0x7c64d0;
+constexpr std::array<std::uint8_t, 14> inventory_flush_entry{
+    0x4c, 0x8b, 0xdc, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xec, 0x50,
+};
+constexpr std::uintptr_t inventory_flush_caller = 0x7c25d5;
+constexpr std::array<std::uint8_t, 12> inventory_flush_call{
+    0x49, 0x8b, 0xce, 0xe8, 0xf3, 0x3e, 0, 0, 0x49, 0x8b, 0x5e, 0x48,
+};
+constexpr std::uint32_t gesture_waiting = 1, gesture_running = 2, gesture_done = 3, gesture_canceled = 4;
+constexpr ULONGLONG gesture_dispatch_timeout_ms = 10000;
+constexpr DWORD single_gesture_wait_ms = 120;
+constexpr std::uintptr_t game_get_tick_count_import = 0x4dbb74c;
+
+bool gesture_dispatch_active(std::optional<std::uint32_t> phase) {
+    return phase == gesture_waiting || phase == gesture_running;
+}
+
+std::uintptr_t read_gesture_clock(const Process& process) {
+    const auto address = process.read<std::uintptr_t>(process.base() + game_get_tick_count_import).value_or(0);
+    const auto local_address = reinterpret_cast<std::uintptr_t>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetTickCount"));
+    MEMORY_BASIC_INFORMATION local{}, remote{};
+    if (!address || !local_address ||
+        VirtualQuery(reinterpret_cast<const void*>(local_address), &local, sizeof(local)) != sizeof(local) ||
+        VirtualQueryEx(process.writer(), reinterpret_cast<const void*>(address), &remote, sizeof(remote)) != sizeof(remote) ||
+        remote.Type != MEM_IMAGE || remote.State != MEM_COMMIT ||
+        (remote.Protect != PAGE_EXECUTE && remote.Protect != PAGE_EXECUTE_READ &&
+         remote.Protect != PAGE_EXECUTE_READWRITE && remote.Protect != PAGE_EXECUTE_WRITECOPY) ||
+        address - reinterpret_cast<std::uintptr_t>(remote.AllocationBase) !=
+            local_address - reinterpret_cast<std::uintptr_t>(local.AllocationBase)) return 0;
+    return address;
+}
+
+struct GestureDispatch {
+    explicit GestureDispatch(DWORD pid) : invocation(pid, pending_inventory_operations()) {}
+
+    ~GestureDispatch() {
+        // A hook that could not be removed can still reach its control page.
+        // Keep both allocations in the game until its process exits.
+        if (patched) invocation.page = nullptr;
+        else if (control) VirtualFreeEx(invocation.process, reinterpret_cast<void*>(control), 0, MEM_RELEASE);
+    }
+
+    std::uintptr_t code() const { return reinterpret_cast<std::uintptr_t>(invocation.page); }
+
+    bool install(const Process& process, DWORD pid, const GestureRequest& request, std::span<const GestureReward> rewards) {
+        using namespace code_patch;
+        const auto writer = process.writer();
+        const auto clock = rewards.empty() ? 0 : read_gesture_clock(process);
+        if (!rewards.empty() && !clock) return false;
+        if (!invocation.reserve() || !DuplicateHandle(GetCurrentProcess(), writer, GetCurrentProcess(),
+                                                       &invocation.process, 0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
+        site = process.base() + inventory_flush;
+        if (!has_bytes(writer, site, inventory_flush_entry) ||
+            !has_bytes(writer, process.base() + inventory_flush_caller, inventory_flush_call)) return false;
+
+        const auto start = reinterpret_cast<std::uintptr_t>(Ds3GestureBridgeStart);
+        size = reinterpret_cast<std::uintptr_t>(Ds3GestureBridgeEnd) - start;
+        const auto control_offset = reinterpret_cast<std::uintptr_t>(Ds3GestureBridgeControl) - start;
+        std::array<std::uint8_t, 2048> stub{};
+        if (size > stub.size() || control_offset > size || size - control_offset != 2 * sizeof(std::uintptr_t)) return false;
+        control = reinterpret_cast<std::uintptr_t>(VirtualAllocEx(writer, nullptr, sizeof(GestureDispatchControl),
+                                                                 MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        invocation.page = static_cast<std::uint8_t*>(
+            VirtualAllocEx(writer, nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (!control || !invocation.page) return false;
+        GestureDispatchControl state{};
+        state.phase = gesture_canceled;
+        state.request = request;
+        state.count = static_cast<std::uint32_t>(rewards.size());
+        state.notice_clock = clock;
+        std::ranges::copy(rewards, state.rewards.begin());
+        const std::array pointers{control, site + inventory_flush_entry.size()};
+        std::memcpy(stub.data(), Ds3GestureBridgeStart, size);
+        std::memcpy(stub.data() + control_offset, pointers.data(), sizeof(pointers));
+        DWORD previous{};
+        if (!remote_write(writer, control, &state, sizeof(state)) || !remote_write(writer, code(), stub.data(), size) ||
+            !VirtualProtectEx(writer, invocation.page, size, PAGE_EXECUTE_READ, &previous) ||
+            !FlushInstructionCache(writer, invocation.page, size)) return false;
+
+        SuspendedThreads stopped;
+        if (!stopped.capture(pid) || !stopped.outside(site, inventory_flush_entry.size()) ||
+            !has_bytes(writer, site, inventory_flush_entry)) return false;
+        patched = true;
+        if (write_code(writer, site, absolute_jump<inventory_flush_entry.size()>(code()), protection) &&
+            remote_write(writer, control, &gesture_waiting, sizeof(gesture_waiting))) return true;
+        if (write_code(writer, site, inventory_flush_entry, protection)) patched = false;
+        return false;
+    }
+
+    std::optional<std::uint32_t> phase() const {
+        std::uint32_t value{};
+        if (!code_patch::remote_read(invocation.process, control, &value, sizeof(value))) return std::nullopt;
+        return value;
+    }
+
+    bool clear(DWORD pid) {
+        using namespace code_patch;
+        if (!patched) return true;
+        const auto writer = invocation.process;
+        if (WaitForSingleObject(writer, 0) == WAIT_OBJECT_0) {
+            patched = false;
+            return true;
+        }
+        if (phase() == gesture_running) return false;
+        SuspendedThreads stopped;
+        if (!stopped.capture(pid) || !stopped.outside(site, inventory_flush_entry.size(), code(), size)) return false;
+        const auto state = phase();
+        if (!state || *state == gesture_running) return false;
+        if (*state == gesture_waiting &&
+            !remote_write(writer, control, &gesture_canceled, sizeof(gesture_canceled))) return false;
+        if (!has_bytes(writer, site, inventory_flush_entry) &&
+            (!has_bytes(writer, site, absolute_jump<inventory_flush_entry.size()>(code())) ||
+             !write_code(writer, site, inventory_flush_entry, protection))) return false;
+        patched = false;
+        return true;
+    }
+
+    Invocation invocation;
+    std::uintptr_t site{}, control{};
+    std::size_t size{};
+    DWORD protection{};
+    bool patched{};
+    ULONGLONG run_until{};
+};
+
+std::mutex deferred_gesture_mutex;
+std::map<DWORD, std::unique_ptr<GestureDispatch>> deferred_gestures;
+
+void defer_gesture(DWORD pid, std::unique_ptr<GestureDispatch> dispatch) {
+    std::scoped_lock lock(deferred_gesture_mutex);
+    deferred_gestures.emplace(pid, std::move(dispatch));
+}
+
+void finish_deferred_gesture() {
+    std::scoped_lock lock(deferred_gesture_mutex);
+    std::erase_if(deferred_gestures, [](const auto& entry) {
+        auto& dispatch = *entry.second;
+        if (dispatch.run_until > GetTickCount64() && gesture_dispatch_active(dispatch.phase()))
+            return false;
+        return dispatch.clear(entry.first);
+    });
+}
+
+bool gesture_dispatch_exists(DWORD pid) {
+    std::scoped_lock lock(deferred_gesture_mutex);
+    return deferred_gestures.contains(pid);
+}
+
+struct SaleParameters {
+    std::uintptr_t world_slot, game_data_slot, game_manager_slot, player, attributes;
+    std::uintptr_t slot, price, allowed, slot_status, adjust, wallet;
+    int wallet_limit;
+    std::uint32_t quantity;
+    std::int64_t total_price;
+};
+
+static_assert(offsetof(SaleParameters, slot) == 0x28 && offsetof(SaleParameters, price) == 0x30);
+static_assert(offsetof(SaleParameters, allowed) == 0x38 && offsetof(SaleParameters, slot_status) == 0x40);
+static_assert(offsetof(SaleParameters, adjust) == 0x48 && offsetof(SaleParameters, wallet) == 0x50);
+static_assert(offsetof(SaleParameters, wallet_limit) == 0x58 && offsetof(SaleParameters, quantity) == 0x5c);
+static_assert(offsetof(SaleParameters, total_price) == 0x60 && sizeof(SaleParameters) == 0x68);
+static_assert(sizeof(SaleSlot) == 8 && offsetof(SaleSlot, handle) == 4);
+static_assert(sizeof(SaleCopy) == 0x18 && offsetof(SaleCopy, retained) == 8 &&
+              offsetof(SaleCopy, item_id) == 0x10 && offsetof(SaleCopy, unit_price) == 0x14);
+
 Result win_error(const wchar_t* zh, const wchar_t* en) {
     const auto error = std::to_wstring(GetLastError());
     return {false, LocalizedText{std::wstring(zh) + L"（Windows " + error + L"）。",
@@ -382,6 +568,36 @@ std::optional<std::vector<std::uint32_t>> read_collection_inventory(const Proces
     return items;
 }
 
+std::optional<CarriedInventory> read_carried_inventory(const Process& process, std::uintptr_t attributes) {
+    const auto manager_slot = process.base() + profile::game_data;
+    const auto manager = process.ptr(manager_slot);
+    if (!manager || !attributes || process.ptr(manager + 0x10) != attributes) return std::nullopt;
+    const auto carried = attributes + carried_inventory_offset;
+    const auto layout = inventory_layout(process, carried);
+    if (!layout) return std::nullopt;
+    const auto read_entries = [&](std::vector<InventoryEntry>& entries) {
+        entries.resize(layout->first_count + layout->second_count);
+        return (!layout->first_count || process.read_bytes(layout->first_bank, entries.data(),
+                                                          layout->first_count * sizeof(InventoryEntry))) &&
+               (!layout->second_count || process.read_bytes(layout->second_bank, entries.data() + layout->first_count,
+                                                             layout->second_count * sizeof(InventoryEntry)));
+    };
+
+    CarriedInventory inventory;
+    std::vector<InventoryEntry> again;
+    const auto equipped = process.read<EquippedSlots>(attributes + equipped_slots_offset);
+    const auto souls = process.read<int>(attributes + 0x74);
+    if (!equipped || !souls || *souls < 0 || *souls > inventory_soul_limit ||
+        !read_entries(inventory.entries) || !read_entries(again) || inventory.entries != again ||
+        process.read<EquippedSlots>(attributes + equipped_slots_offset) != equipped ||
+        inventory_layout(process, carried) != layout || process.ptr(manager + 0x10) != attributes ||
+        process.ptr(manager_slot) != manager)
+        return std::nullopt;
+    inventory.equipped = *equipped;
+    inventory.souls = *souls;
+    return inventory;
+}
+
 bool same_inventory_context(const InventoryCount& before, const InventoryCount& after) {
     return before.manager && before.manager == after.manager && before.attributes == after.attributes &&
            before.carried_context == after.carried_context && before.storage_context == after.storage_context &&
@@ -399,10 +615,21 @@ std::optional<InventoryDelta> verify_inventory_delta(const InventoryCount& befor
     return InventoryDelta{carried, stored};
 }
 
-bool grant_in_flight(unsigned long pid) {
-    const auto& registry = pending_grants();
+bool inventory_operation_in_flight(unsigned long pid) {
+    finish_deferred_gesture();
+    const auto& registry = pending_inventory_operations();
     std::scoped_lock lock(registry->mutex);
     return registry->processes.contains(pid);
+}
+
+bool maintain_gesture_dispatch(unsigned long pid, bool cancel) {
+    if (cancel) {
+        std::scoped_lock lock(deferred_gesture_mutex);
+        if (const auto current = deferred_gestures.find(pid); current != deferred_gestures.end())
+            current->second->run_until = 0;
+    }
+    finish_deferred_gesture();
+    return !cancel || !gesture_dispatch_exists(pid);
 }
 
 Result grant_inventory(HANDLE process, std::uintptr_t map_item_global,
@@ -445,7 +672,7 @@ Result grant_inventory(HANDLE process, std::uintptr_t map_item_global,
     const DWORD pid = GetProcessId(process);
     if (!pid) return win_error(L"无法识别当前游戏进程", L"Could not identify the game process");
 
-    auto invocation = std::make_unique<Invocation>(pid, pending_grants());
+    auto invocation = std::make_unique<Invocation>(pid, pending_inventory_operations());
     if (!invocation->reserve())
         return {false, LocalizedText{
             L"上一条获取请求仍在执行，请先核对游戏背包。",
@@ -509,4 +736,207 @@ Result grant_inventory(HANDLE process, std::uintptr_t map_item_global,
             static_cast<double>(submitted)};
 }
 
+bool verify_inventory_sale(const Process& process) {
+    if (!process.alive() || !process.base()) return false;
+    for (const auto& anchor : {sale_slot, sale_price, sale_allowed, sale_slot_status, sale_adjust, sale_wallet}) {
+        if (process.read<decltype(SaleEntryPoint::bytes)>(process.base() + anchor.offset) != anchor.bytes)
+            return false;
+    }
+    return true;
 }
+
+SaleExecution execute_inventory_sale(const Process& process, const InventoryOwner& owner, std::span<const SaleCopy> plan,
+                                     std::int64_t total_price) {
+    const HANDLE writer = process.writer();
+    if (!writer || GetProcessId(writer) != owner.pid || !verify_inventory_sale(process) ||
+        plan.empty() || plan.size() > inventory_entry_limit || total_price < 0 || total_price > inventory_soul_limit)
+        return {};
+
+    const auto base = process.base();
+    const SaleParameters data{
+        base + profile::world_char, base + profile::game_data, base + profile::game_manager,
+        owner.player, owner.attributes, base + sale_slot.offset, base + sale_price.offset,
+        base + sale_allowed.offset, base + sale_slot_status.offset, base + sale_adjust.offset,
+        base + sale_wallet.offset, inventory_soul_limit, static_cast<std::uint32_t>(plan.size()), total_price,
+    };
+    const auto size = reinterpret_cast<std::uintptr_t>(Ds3InventorySaleEnd) -
+                      reinterpret_cast<std::uintptr_t>(Ds3InventorySaleStart);
+    if (!size || size > 4096) return {};
+    const auto data_offset = (size + 15) & ~std::size_t{15};
+    const auto list_size = plan.size_bytes();
+    const auto page_size = data_offset + sizeof(data) + list_size;
+    auto invocation = std::make_unique<Invocation>(owner.pid, pending_inventory_operations());
+    if (!invocation->reserve()) return {};
+    const HANDLE self = GetCurrentProcess();
+    if (!DuplicateHandle(self, writer, self, &invocation->process, 0, FALSE, DUPLICATE_SAME_ACCESS)) return {};
+    invocation->cleanup = CreateThreadpoolWait(Invocation::on_completion, invocation.get(), nullptr);
+    if (!invocation->cleanup) return {};
+    invocation->page = static_cast<std::uint8_t*>(
+        VirtualAllocEx(writer, nullptr, page_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!invocation->page) return {};
+    auto* parameters = invocation->page + data_offset;
+    DWORD previous{};
+    if (!write(writer, invocation->page, Ds3InventorySaleStart, size) ||
+        !write(writer, parameters, &data, sizeof(data)) ||
+        !write(writer, parameters + sizeof(data), plan.data(), list_size) ||
+        !VirtualProtectEx(writer, invocation->page, page_size, PAGE_EXECUTE_READ, &previous) ||
+        !FlushInstructionCache(writer, invocation->page, size))
+        return {};
+
+    invocation->thread = CreateRemoteThread(writer, nullptr, 0,
+        reinterpret_cast<LPTHREAD_START_ROUTINE>(invocation->page), parameters, 0, nullptr);
+    if (!invocation->thread) return {};
+    if (WaitForSingleObject(invocation->thread, grant_wait_ms) != WAIT_OBJECT_0) {
+        auto* deferred = invocation.release();
+        SetThreadpoolWait(deferred->cleanup, deferred->thread, nullptr);
+        return {true, std::nullopt};
+    }
+    DWORD sold{};
+    if (!GetExitCodeThread(invocation->thread, &sold) || sold > plan.size())
+        return {true, std::nullopt};
+    return {true, static_cast<unsigned>(sold)};
+}
+
+namespace {
+
+bool gesture_actor_matches(const Process& process, const InventoryOwner& owner) {
+    const auto base = process.base();
+    const auto player = process.ptr(process.ptr(base + profile::world_char) + 0x80);
+    const auto game_data = process.ptr(base + profile::game_data);
+    const auto settings = process.ptr(game_data + 0x58);
+    const auto game_manager = process.ptr(base + profile::game_manager);
+    const auto stats = process.ptr(process.ptr(player + 0x1f90) + 0x18);
+    return Process::checked_pointer(owner.player) && player == owner.player &&
+           process.ptr(game_data + 0x10) == owner.attributes &&
+           process.read<std::uint8_t>(settings + 0x20) == 1 &&
+           process.read<std::uint8_t>(game_manager + 0xb1c) == 0 &&
+           process.read<std::uint32_t>(base + profile::loading_flags) == 0 &&
+           process.read<int>(stats + 0xd8).value_or(0) > 0;
+}
+
+struct GestureExecution {
+    GestureUnlockResult result;
+    std::array<std::uint8_t, gesture_count> outcomes{};
+};
+
+GestureExecution execute_gesture_reward(const Process& process, DWORD pid, const GestureRequest& request,
+                                        std::span<const GestureReward> rewards) {
+    auto dispatch = std::make_unique<GestureDispatch>(pid);
+    if (!dispatch->install(process, pid, request, rewards)) {
+        if (!dispatch->clear(pid)) defer_gesture(pid, std::move(dispatch));
+        return {GestureUnlockResult::failed};
+    }
+
+    const auto start = GetTickCount64();
+    const auto wait_ms = rewards.empty() ? grant_wait_ms : rewards.size() == 1 ? single_gesture_wait_ms : 0;
+    auto phase = dispatch->phase();
+    while (gesture_dispatch_active(phase) && GetTickCount64() - start < wait_ms) {
+        Sleep(8);
+        phase = dispatch->phase();
+    }
+    if (!rewards.empty() && gesture_dispatch_active(phase)) {
+        // The game owns the cadence. Keep the operation live between frames
+        // while the trainer continues to poll and update its own window.
+        dispatch->run_until = start + gesture_dispatch_timeout_ms;
+        defer_gesture(pid, std::move(dispatch));
+        return {GestureUnlockResult::pending};
+    }
+    const bool removed = dispatch->clear(pid);
+    const auto final_phase = dispatch->phase();
+    const auto code = process.read<std::uint32_t>(dispatch->control + offsetof(GestureDispatchControl, result));
+    const bool outcomes_ready = final_phase == gesture_done || (!rewards.empty() && final_phase == gesture_canceled && code == 1);
+    GestureExecution execution{GestureUnlockResult::pending};
+    if (outcomes_ready && code == 1 && !rewards.empty()) {
+        const auto address = dispatch->control + offsetof(GestureDispatchControl, outcomes);
+        if (process.read_bytes(address, execution.outcomes.data(), rewards.size()))
+            execution.result = GestureUnlockResult::unlocked;
+    } else if (outcomes_ready && (code == 1 || code == 2)) {
+        execution.result = code == 1 ? GestureUnlockResult::unlocked : GestureUnlockResult::already_unlocked;
+    } else if ((removed && final_phase == gesture_canceled) || (final_phase == gesture_done && code == 0)) {
+        execution.result = GestureUnlockResult::failed;
+    }
+    if (!removed) {
+        defer_gesture(pid, std::move(dispatch));
+    }
+    return execution;
+}
+
+} // namespace
+
+GestureBatchResult unlock_gestures(const Process& process, const InventoryOwner& owner, std::span<const std::uint32_t> ids) {
+    const auto writer = process.writer();
+    if (!writer || !owner.pid || GetProcessId(writer) != owner.pid || ids.empty() || ids.size() > gesture_count ||
+        !gesture_actor_matches(process, owner)) return {GestureUnlockResult::invalid};
+    if (inventory_operation_in_flight(owner.pid) || gesture_dispatch_exists(owner.pid))
+        return {GestureUnlockResult::busy};
+
+    const auto before = read_gesture_records(process, owner.attributes);
+    if (!before) return {GestureUnlockResult::invalid};
+    GestureBatchResult result{GestureUnlockResult::unlocked};
+    std::bitset<gesture_count> selected;
+    std::array<GestureReward, gesture_count> rewards{};
+    std::size_t count{};
+    for (const auto id : ids) {
+        if (!id || id > gesture_count) return {GestureUnlockResult::invalid};
+        if (selected.test(id - 1)) continue;
+        selected.set(id - 1);
+        const auto unlocked = before->unlocked(id);
+        if (!unlocked) return {GestureUnlockResult::invalid};
+        if (*unlocked) {
+            ++result.already;
+            continue;
+        }
+        const auto reward = read_gesture_reward(process, id);
+        if (!reward) return {GestureUnlockResult::invalid};
+        rewards[count++] = *reward;
+    }
+    if (!count) {
+        result.result = GestureUnlockResult::already_unlocked;
+        return result;
+    }
+    const auto request = make_gesture_request(process, owner, *before, rewards.front().id);
+    if (!request) return {GestureUnlockResult::invalid};
+    const auto execution = execute_gesture_reward(process, owner.pid, *request, std::span(rewards).first(count));
+    result.result = execution.result;
+    if (execution.result != GestureUnlockResult::unlocked) return result;
+    const auto after = read_gesture_records(process, owner.attributes);
+    if (!after || after->data != before->data || !gesture_actor_matches(process, owner))
+        return {GestureUnlockResult::pending, 0, result.already};
+    for (std::size_t i = 0; i < count; ++i) {
+        if (after->unlocked(rewards[i].id) != true) continue;
+        const auto outcome = execution.outcomes[i];
+        if (outcome == 2) ++result.already;
+        else if (outcome == 1 || outcome == 5) {
+            ++result.unlocked;
+            if (outcome == 5) ++result.flags_pending;
+        }
+    }
+    return result;
+}
+
+GestureUnlockResult unlock_gesture(const Process& process, const InventoryOwner& owner, std::uint32_t id) {
+    const auto result = unlock_gestures(process, owner, std::span(&id, 1));
+    if (result.result != GestureUnlockResult::unlocked) return result.result;
+    if (result.flags_pending) return GestureUnlockResult::flag_pending;
+    if (result.unlocked) return GestureUnlockResult::unlocked;
+    return result.already ? GestureUnlockResult::already_unlocked : GestureUnlockResult::failed;
+}
+
+GestureUnlockResult sync_completed_gesture_flags(const Process& process, const InventoryOwner& owner) {
+    const auto writer = process.writer();
+    if (!writer || !owner.pid || GetProcessId(writer) != owner.pid || !gesture_actor_matches(process, owner))
+        return GestureUnlockResult::invalid;
+    if (inventory_operation_in_flight(owner.pid) || gesture_dispatch_exists(owner.pid))
+        return GestureUnlockResult::busy;
+    const auto before = read_gesture_records(process, owner.attributes);
+    const auto request = before ? make_gesture_request(process, owner, *before, 0) : std::nullopt;
+    if (!request) return GestureUnlockResult::invalid;
+    const auto execution = execute_gesture_reward(process, owner.pid, *request, {});
+    if (execution.result != GestureUnlockResult::unlocked && execution.result != GestureUnlockResult::already_unlocked)
+        return execution.result;
+    if (!gesture_actor_matches(process, owner) || read_gesture_flag_sync(process, owner) != true)
+        return GestureUnlockResult::pending;
+    return execution.result;
+}
+
+} // namespace ds3

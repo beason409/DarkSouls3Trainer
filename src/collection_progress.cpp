@@ -1,5 +1,6 @@
 #include "collection_progress.hpp"
 
+#include "gesture_unlock.hpp"
 #include "item_grant.hpp"
 #include "process.hpp"
 #include "profile.hpp"
@@ -13,32 +14,20 @@ namespace {
 
 // File version and image hash are checked before this reader runs.
 constexpr std::uintptr_t player_data_vtable = 0x27c5918;
-constexpr std::uintptr_t gesture_data_vtable = 0x27c4070;
 constexpr std::uintptr_t trophy_data_vtable = 0x27c7dd0;
 constexpr unsigned character_data_offset = 0x10;
-constexpr unsigned gesture_data_offset = 0x7b8;
 constexpr unsigned trophy_data_offset = 0x08;
-constexpr unsigned gesture_records_offset = 0x10;
 constexpr unsigned infusion_flags_offset = 0x1c;
 
 std::optional<CollectionEntries> read_gestures(const Process& process, std::uintptr_t attributes) {
-    const auto slot = attributes + gesture_data_offset;
-    const auto data = process.ptr(slot);
-    if (!data || process.ptr(data) != process.base() + gesture_data_vtable) return std::nullopt;
-
-    // GestureGameData serializes 41 records. The low bit marks an unlocked
-    // gesture, the remaining low word holds the signed 15-bit gesture ID.
-    using Records = std::array<std::uint32_t, 41>;
-    const auto records = process.read<Records>(data + gesture_records_offset);
-    if (!records || process.read<Records>(data + gesture_records_offset) != records ||
-        process.ptr(slot) != data) return std::nullopt;
+    const auto records = read_gesture_records(process, attributes);
+    if (!records) return std::nullopt;
 
     CollectionEntries obtained;
     for (std::size_t i = 0; i < std::size(gestures); ++i) {
-        const auto id = gestures[i].id;
-        const auto record = (*records)[id - 1];
-        if (((record >> 1) & 0x7fffu) != id) return std::nullopt;
-        obtained[i] = (record & 1u) != 0;
+        const auto unlocked = records->unlocked(gestures[i].id);
+        if (!unlocked) return std::nullopt;
+        obtained[i] = *unlocked;
     }
     return obtained;
 }

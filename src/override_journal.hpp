@@ -9,7 +9,7 @@
 
 namespace ds3 {
 
-enum class OwnerKind { image, player, stats, attributes, behavior, drop_table, terrain_table };
+enum class OwnerKind { image, player, stats, attributes, drop_table, terrain_table };
 enum class Ownership { current, detached, unknown };
 
 struct WriteOwner {

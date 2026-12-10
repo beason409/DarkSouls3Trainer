@@ -14,14 +14,13 @@ inline constexpr std::uintptr_t world_char = 0x477fdb8;
 inline constexpr std::uintptr_t game_data = 0x47572b8;
 inline constexpr std::uintptr_t game_manager = 0x475ac00;
 inline constexpr std::uintptr_t field_area = 0x475abd0;
+// The native menu load paths set either of the first two bytes in this word.
+inline constexpr std::uintptr_t loading_flags = 0x4763260;
 inline constexpr std::uintptr_t debug_flags = 0x477fe94;
 inline constexpr unsigned debug_no_enemy_attack = 0x0b;
 inline constexpr unsigned debug_no_enemy_move = 0x0c;
 inline constexpr unsigned debug_stop_enemy_ai = 0x0d;
 inline constexpr std::uintptr_t animation_transient_default = 0x9a3e78;
-inline constexpr std::uintptr_t animation_rate_read = 0x9a3dc5;
-inline constexpr std::uint64_t animation_rate_instruction = 0x00000a5883100ff3;
-inline constexpr unsigned animation_rate_offset = 0xa58;
 inline constexpr std::uintptr_t map_item = 0x4769240;
 inline constexpr std::uintptr_t give_item = 0x7c4080;
 inline constexpr std::uintptr_t addable_quantity = 0xb047a0;

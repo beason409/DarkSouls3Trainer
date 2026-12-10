@@ -34,6 +34,7 @@ using CollectionEntries = std::bitset<107>;
 struct CollectionProgress {
     // A missing field indicates that its source could not be read consistently.
     std::array<std::optional<CollectionEntries>, collection_count> obtained{};
+    std::optional<std::uint64_t> character_generation;
 
     bool operator==(const CollectionProgress&) const = default;
 };

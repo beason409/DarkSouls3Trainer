@@ -1,6 +1,7 @@
 #include "window.hpp"
 #include "app.hpp"
 #include "catalog_accessibility.hpp"
+#include "catalog_search.hpp"
 #include "hotkeys.hpp"
 #include "item_timing.hpp"
 
@@ -22,6 +23,7 @@
 #include <future>
 #include <iterator>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -55,6 +57,15 @@ constexpr int github_id = 126;
 constexpr int collection_filter_id = 127;
 constexpr int collection_list_id = 128;
 constexpr int collection_group_id = 130;
+constexpr int inventory_list_id = 136;
+constexpr int inventory_filter_id = 137;
+constexpr int inventory_quantity_id = 138;
+constexpr int inventory_sell_id = 139;
+constexpr int inventory_select_all_id = 140;
+constexpr int inventory_rare_id = 141;
+constexpr int inventory_bulk_item_id = 142;
+constexpr int collection_add_id = 143;
+constexpr int collection_select_all_id = 144;
 constexpr int action_id = 200;
 constexpr int hotkey_bind_id = 400;
 constexpr int attribute_value_id = 500;
@@ -68,7 +79,7 @@ constexpr int item_thumb_timer = 7;
 constexpr UINT item_selection_message = WM_APP + 1;
 constexpr UINT item_accessibility_message = WM_APP + 2;
 constexpr UINT app_work_message = WM_APP + 3;
-constexpr UINT item_filter_delay_ms = 65;
+constexpr UINT item_filter_delay_ms = 16;
 constexpr UINT ui_frame_ms = 16;
 constexpr UINT drag_frame_ms = 10;
 constexpr UINT hotkey_poll_ms = 16;
@@ -84,7 +95,10 @@ constexpr int numeric_input_limit = 32;
 constexpr int collection_sidebar_width = 256;
 constexpr int collection_gap = 18;
 constexpr int collection_status_width = 86;
+constexpr int collection_add_width = 176;
 constexpr ULONGLONG collection_sample_ms = 1000;
+constexpr ULONGLONG inventory_sample_ms = 1000;
+constexpr std::array inventory_count_columns{56, 77, 66, 80, 76};
 
 constexpr COLORREF canvas = RGB(23, 27, 29);
 constexpr COLORREF rail = RGB(30, 36, 39);
@@ -102,7 +116,7 @@ constexpr Phrase online_warning{
     L"请不要在联机模式下使用，可能导致游戏崩溃。",
     L"Do not use in online mode. Online use may crash the game."};
 
-enum class Page { combat, resources, stats, items, collections };
+enum class Page { combat, resources, stats, items, collections, inventory };
 enum class ToggleState { off, preset, waiting, applied };
 enum class ItemFilter { initial, search, category };
 
@@ -120,9 +134,11 @@ constexpr PageInfo pages[] = {
      {L"魂与物品", L"Souls & Items"}, {L"位置与动作速度", L"Position & Action Speed"}},
     {{L"角色属性", L"Attributes"}, {L"输入目标数值并应用，等级随属性更新", L"Enter new values and apply them to update your attributes and level"},
      {L"生存属性", L"Survival Attributes"}, {L"战斗属性", L"Combat Attributes"}},
-    {{L"物品添加", L"Add Items"}, {L"按分类、名称或物品 ID 筛选", L"Filter by category, name or item ID"},
+    {{L"物品添加", L"Add Items"}, {L"按中英文、拼音、分类或 ID 搜索", L"Search by Chinese or English name, pinyin, category, or ID"},
      {L"", L""}, {L"", L""}},
     {{L"收集成就", L"Collections"}, {L"载入角色后自动读取收集进度", L"Collection progress updates while a character is loaded"},
+     {L"", L""}, {L"", L""}},
+    {{L"背包管理", L"Inventory"}, {L"查看随身物品并远程出售重复装备", L"View carried items and remotely sell extra equipment"},
      {L"", L""}, {L"", L""}},
 };
 
@@ -195,6 +211,7 @@ std::wstring_view category_label(std::wstring_view category, Language language) 
     if (category == L"Pyromancy") return localized(language, L"咒术", L"Pyromancies");
     if (category == L"Miracle") return localized(language, L"奇迹", L"Miracles");
     if (category == L"Goods") return localized(language, L"道具", L"Goods");
+    if (category == L"Gesture") return localized(language, L"肢体动作", L"Gestures");
     return category;
 }
 
@@ -205,11 +222,6 @@ std::array<wchar_t, 9> item_hex(std::uint32_t id) {
         value[column] = digits[id & 0xf];
         id >>= 4;
     }
-    return value;
-}
-
-std::wstring lowercase(std::wstring value) {
-    if (!value.empty()) CharLowerBuffW(value.data(), static_cast<DWORD>(value.size()));
     return value;
 }
 
@@ -294,7 +306,7 @@ const wchar_t* mode_button_text(const Status& status, Language language) {
 struct CatalogRow {
     std::wstring_view name_zh, name_en, category_zh, category_en;
     std::array<wchar_t, 9> id;
-    std::wstring search_key;
+    CatalogSearchKey search_key;
     int category_index;
 };
 
@@ -303,13 +315,16 @@ struct AppUpdate {
     std::optional<AttributeSnapshot> attributes;
     std::optional<CollectionProgress> collections;
     std::optional<std::uint64_t> collection_visit;
+    std::optional<InventoryView> inventory;
+    std::optional<std::uint64_t> inventory_visit;
     bool attributes_sampled{};
     bool can_grant{};
+    bool can_grant_gesture{};
     bool grant_pending{};
     item_timing::Time finished;
 };
 
-enum class AppWork { poll, feature, grant, attributes, close };
+enum class AppWork { poll, feature, grant, collection_grant, sale, attributes, close };
 using AppOperation = std::function<Result(App&)>;
 
 struct FeatureFeedback {
@@ -387,13 +402,40 @@ struct Window {
     std::array<HWND, collection_count> collection_groups{};
     HWND collection_filter = nullptr;
     HWND collection_list = nullptr;
+    HWND collection_add = nullptr;
+    HWND collection_select_all = nullptr;
     std::array<std::wstring, collection_count> collection_counts;
+    std::wstring collection_add_caption;
     std::optional<CollectionProgress> collection_progress;
     std::vector<std::size_t> collection_rows;
     std::size_t selected_collection{};
     bool collection_missing_only = true;
+    bool collection_updating = false;
+    bool collection_clear_selection = false;
     std::uint64_t collection_visit{};
     ULONGLONG next_collection_sample{};
+    HWND inventory_filter = nullptr;
+    HWND inventory_list = nullptr;
+    HWND inventory_quantity = nullptr;
+    HWND inventory_sell = nullptr;
+    HWND inventory_select_all = nullptr;
+    HWND inventory_rare = nullptr;
+    HWND inventory_bulk_item = nullptr;
+    std::optional<InventoryView> inventory_view;
+    std::vector<std::size_t> inventory_rows;
+    std::vector<const Item*> inventory_names;
+    std::vector<SaleLine> inventory_batch;
+    SaleTotals inventory_batch_totals;
+    LocalizedText inventory_receipt;
+    std::uint64_t inventory_visit{};
+    ULONGLONG next_inventory_sample{};
+    bool inventory_receipt_ok = true;
+    bool inventory_sellable_only = false;
+    bool inventory_include_rare = false;
+    bool inventory_review_batch = false;
+    bool inventory_updating = false;
+    bool inventory_submitting = false;
+    bool can_sell = false;
     HWND hot = nullptr;
     Page page = Page::combat;
     Status previous_status{};
@@ -409,6 +451,7 @@ struct Window {
     bool category_open = false;
     bool confirming = false;
     bool filter_pending = false;
+    bool search_composing = false;
     bool refiltering = false;
     bool selection_update_queued = false;
     bool catalog_ready = false;
@@ -434,12 +477,16 @@ struct Window {
     UINT status_interval{};
     std::deque<std::function<void()>> app_commands;
     std::optional<GrantRequest> grant_request;
+    bool collection_grant_queued = false;
+    bool grant_readback_pending = false;
+    bool grant_from_collection = false;
     std::optional<AttributeSnapshot> attributes;
     std::optional<std::uint64_t> attribute_draft_generation;
     std::array<bool, attribute_count> attribute_dirty{};
     bool updating_attribute_inputs = false;
     bool attribute_submission_pending = false;
     bool can_grant = false;
+    bool can_grant_gesture = false;
     bool close_after_work = false;
     bool moving_or_sizing = false;
     bool layout_pending = false;
@@ -472,10 +519,30 @@ struct Window {
         case github_id: return tr(L"GitHub ★ 求赞", L"★ Star on GitHub");
         case collection_filter_id: return collection_missing_only ? tr(L"显示全部", L"Show All")
                                                                     : tr(L"只看缺项", L"Missing Only");
+        case collection_add_id: return collection_add_caption.empty() ? collection_action_label() : collection_add_caption.c_str();
+        case collection_select_all_id: return collection_clear_selection ? tr(L"清空选择", L"Clear Selection")
+                                                                        : tr(L"全选缺项", L"Select All Missing");
+        case inventory_filter_id:
+            if (!inventory_batch.empty())
+                return inventory_review_batch ? tr(L"显示全部", L"Show All") : tr(L"只看已选", L"Show Selected");
+            return inventory_sellable_only ? tr(L"显示全部", L"Show All") : tr(L"只看可售重复", L"Sellable Extras");
+        case inventory_sell_id: return inventory_batch.empty() ? tr(L"远程出售", L"Sell Remotely")
+                                                                : tr(L"出售所选", L"Sell Selected");
+        case inventory_select_all_id: return inventory_batch.empty() ? tr(L"全选可售重复", L"Select All Extras")
+                                                                      : tr(L"清空选择", L"Clear Selection");
+        case inventory_rare_id: return inventory_include_rare ? tr(L"包括稀有武器（开启）", L"Include Rare Weapons (On)")
+                                                               : tr(L"包括稀有武器（关闭）", L"Include Rare Weapons (Off)");
+        case inventory_bulk_item_id: {
+            const auto* item = selected_inventory();
+            return item && inventory_batch_line(item->id) ? tr(L"移出本项", L"Remove Item")
+                                                           : tr(L"加入本项", L"Include Item");
+        }
         case apply_attributes_id: return tr(L"应用属性", L"Apply Attributes");
         case hotkey_toggle_id: return hotkeys_enabled ? tr(L"快捷键已启用", L"Hotkeys Enabled")
                                                        : tr(L"快捷键已暂停", L"Hotkeys Paused");
-        default: return tr(L"添加选中物品", L"Add Selected Item");
+        default:
+            return selected_item() && is_gesture_catalog_id(selected_item()->id)
+                ? tr(L"解锁选中动作", L"Unlock Selected Gesture") : tr(L"添加选中物品", L"Add Selected Item");
         }
     }
 
@@ -520,7 +587,8 @@ struct Window {
         medium = make_font(16, FW_SEMIBOLD);
         english_nav = make_font(14, FW_SEMIBOLD);
         heading = make_font(28, FW_SEMIBOLD);
-        for (HWND control : {search, category, item_list, quantity, souls, speed, collection_list}) {
+        for (HWND control : {search, category, item_list, quantity, souls, speed, collection_list,
+                             inventory_list, inventory_quantity}) {
             SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(regular), TRUE);
         }
         for (HWND control : attribute_inputs)
@@ -692,6 +760,7 @@ struct Window {
         warning_label = create_control(L"STATIC", online_warning.get(language),
                                        SS_CENTERIMAGE | SS_NOPREFIX | SS_ENDELLIPSIS, online_warning_id);
         search = create_edit(L"", search_id, 120);
+        SetWindowSubclass(search, search_input_proc, 1, reinterpret_cast<DWORD_PTR>(this));
         update_search_prompt();
         category = create_control(L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, category_id);
         item_list = create_control(WC_LISTVIEWW, L"", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL |
@@ -718,7 +787,7 @@ struct Window {
         for (std::size_t i = 0; i < collection_groups.size(); ++i)
             collection_groups[i] = create_button(L"", collection_group_id + static_cast<int>(i));
         collection_filter = create_button(button_text(collection_filter_id), collection_filter_id);
-        collection_list = create_control(WC_LISTVIEWW, L"", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL |
+        collection_list = create_control(WC_LISTVIEWW, L"", WS_TABSTOP | WS_BORDER | LVS_REPORT |
                                          LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER, collection_list_id);
         ListView_SetExtendedListViewStyle(collection_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
         ListView_SetBkColor(collection_list, surface);
@@ -730,7 +799,34 @@ struct Window {
             column.iSubItem = i;
             ListView_InsertColumn(collection_list, i, &column);
         }
+        collection_select_all = create_button(button_text(collection_select_all_id), collection_select_all_id);
+        collection_add = create_button(button_text(collection_add_id), collection_add_id);
+        set_enabled(collection_select_all, false);
+        set_enabled(collection_add, false);
         update_collection_view(true);
+        inventory_filter = create_button(button_text(inventory_filter_id), inventory_filter_id);
+        inventory_select_all = create_button(button_text(inventory_select_all_id), inventory_select_all_id);
+        inventory_rare = create_button(button_text(inventory_rare_id), inventory_rare_id);
+        inventory_list = create_control(WC_LISTVIEWW, L"", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL |
+                                        LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER, inventory_list_id);
+        ListView_SetExtendedListViewStyle(inventory_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+        ListView_SetBkColor(inventory_list, surface);
+        ListView_SetTextBkColor(inventory_list, surface);
+        ListView_SetTextColor(inventory_list, primary);
+        for (int i = 0; i <= static_cast<int>(inventory_count_columns.size()); ++i) {
+            LVCOLUMNW column{};
+            column.mask = LVCF_SUBITEM | LVCF_FMT;
+            column.iSubItem = i;
+            column.fmt = i == 0 ? LVCFMT_LEFT : LVCFMT_RIGHT;
+            ListView_InsertColumn(inventory_list, i, &column);
+        }
+        update_inventory_headers();
+        inventory_quantity = create_edit(L"1", inventory_quantity_id, 8, ES_CENTER | ES_NUMBER);
+        inventory_sell = create_button(button_text(inventory_sell_id), inventory_sell_id);
+        inventory_bulk_item = create_button(button_text(inventory_bulk_item_id), inventory_bulk_item_id);
+        inventory_names.reserve(item_catalog.size());
+        for (const auto& item : item_catalog) inventory_names.push_back(&item);
+        std::ranges::sort(inventory_names, {}, &Item::id);
 #ifdef DS3_ITEM_TIMING
         if (item_timing::samples().enabled) {
             SetWindowSubclass(item_list, timing_paint, 1, reinterpret_cast<DWORD_PTR>(this));
@@ -742,7 +838,7 @@ struct Window {
         apply_fonts();
         layout();
         update_catalog();
-        sync_app_view(app.can_grant());
+        sync_app_view(app.can_grant(), app.can_grant_gesture(), app.grant_pending());
         update_status_timer();
         update_hotkey_timer();
         start_app_task();
@@ -764,7 +860,7 @@ struct Window {
         };
         std::vector<Position> positions;
         positions.reserve(buttons.size() + hotkey_buttons.size() + nav.size() + attribute_inputs.size() +
-                          collection_groups.size() + 17);
+                          collection_groups.size() + 24);
         const auto move = [&](HWND control, int x, int y, int width, int height, bool visible = true,
                               bool position_while_hidden = false) {
             const bool shown = (GetWindowLongPtrW(control, GWL_STYLE) & WS_VISIBLE) != 0;
@@ -821,7 +917,23 @@ struct Window {
             move(collection_groups[i], content, 183 + static_cast<int>(i) * 46, collection_sidebar_width, 40,
                  collections_page);
         move(collection_filter, w - 146, 145, 120, 29, collections_page);
-        move(collection_list, detail_left, 211, detail_width, h - 291, collections_page);
+        move(collection_list, detail_left, 211, detail_width, h - 364, collections_page);
+        constexpr int selection_gap = 8;
+        const int collection_action_width = std::min(collection_add_width, (detail_width - selection_gap) * 55 / 100);
+        const int collection_select_width = std::min(150, detail_width - selection_gap - collection_action_width);
+        const int collection_action_left = w - 26 - collection_action_width;
+        move(collection_select_all, collection_action_left - selection_gap - collection_select_width, h - 147,
+             collection_select_width, 34, collections_page);
+        move(collection_add, collection_action_left, h - 147, collection_action_width, 34, collections_page);
+        const bool inventory_page = page == Page::inventory;
+        const bool reviewing = !inventory_batch.empty();
+        move(inventory_select_all, content, 145, 154, 31, inventory_page);
+        move(inventory_rare, content + 164, 145, 220, 31, inventory_page);
+        move(inventory_filter, w - 186, 145, 160, 31, inventory_page);
+        move(inventory_list, content, 241, item_width, h - 365, inventory_page);
+        move(inventory_quantity, w - 234, h - 110, 54, 29, inventory_page && !reviewing, inventory_page);
+        move(inventory_bulk_item, w - 288, h - 112, 108, 33, inventory_page && reviewing, inventory_page);
+        move(inventory_sell, w - 171, h - 114, 145, 37, inventory_page);
 
         HDWP batch = BeginDeferWindowPos(static_cast<int>(positions.size()));
         for (const auto& pos : positions) {
@@ -845,6 +957,12 @@ struct Window {
             const int name_width = sx(detail_width - collection_status_width) - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
             ListView_SetColumnWidth(collection_list, 0, name_width);
             ListView_SetColumnWidth(collection_list, 1, sx(collection_status_width) - 4);
+        }
+        if (inventory_page) {
+            const auto widths = inventory_column_widths();
+            for (int i = 0; i < static_cast<int>(widths.size()); ++i)
+                if (ListView_GetColumnWidth(inventory_list, i) != widths[i])
+                    ListView_SetColumnWidth(inventory_list, i, widths[i]);
         }
         publish_accessible_view();
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -881,7 +999,7 @@ struct Window {
         read_hotkeys(false);
     }
 
-    void paint(HDC dc) const {
+    void paint(HDC dc) {
         const int w = width();
         const int h = height();
         const int content = rail_width + 26;
@@ -945,6 +1063,15 @@ struct Window {
             text(dc, tr(L"状态", L"Status"), bounds(w - 25 - collection_status_width - scrollbar, 183, collection_status_width, 28),
                  small, secondary);
             text(dc, collection_note(), bounds(content, h - 78, w - content - 26, 26), small, secondary);
+            const RECT receipt_area = collection_receipt_bounds();
+            if (grant_from_collection && !item_receipt_message.empty() && RectVisible(dc, &receipt_area)) {
+                std::wstring receipt = item_receipt_message.get(language);
+                if (receipt_item) receipt.append(L"  ·  ").append(display_name(*receipt_item, language));
+                text(dc, receipt, receipt_area, small, receipt_ok ? live : accent);
+                receipt_painted();
+            }
+        } else if (page == Page::inventory) {
+            paint_inventory(dc, content, w, h);
         } else {
             const int column_w = (w - content - 26 - 16) / 2;
             text(dc, info.first_column.get(language), bounds(content, 145, column_w, 35), medium, accent);
@@ -1012,6 +1139,17 @@ struct Window {
                 text(dc, L"›", {right, rect.top, rect.right - sx(9), rect.bottom},
                      heading, disabled ? muted : accent, DT_CENTER);
             }
+        } else if (id == inventory_rare_id) {
+            fill(dc, rect, inventory_include_rare ? accent_surface : hovered ? surface_hover : surface);
+            stroke(dc, rect, inventory_include_rare ? accent : line_color);
+            const LONG x = rect.left + sx(10);
+            const LONG y = rect.top + (rect.bottom - rect.top - sx(14)) / 2;
+            const RECT indicator{x, y, x + sx(14), y + sx(14)};
+            stroke(dc, indicator, inventory_include_rare ? accent : muted);
+            if (inventory_include_rare)
+                text(dc, L"✓", indicator, small, accent, DT_CENTER);
+            text(dc, tr(L"包括稀有武器", L"Include Rare Weapons"),
+                 {rect.left + sx(32), rect.top, rect.right - sx(8), rect.bottom}, regular, disabled ? muted : primary);
         } else if (id >= hotkey_bind_id && id <= hotkey_toggle_id) {
             bool highlighted = hotkeys_enabled;
             std::wstring_view label = button_text(hotkey_toggle_id);
@@ -1030,7 +1168,8 @@ struct Window {
             fill(dc, rect, disabled ? surface : hovered || pressed ? accent : accent_surface);
             stroke(dc, rect, disabled ? line_color : accent);
             const bool pager = id == item_previous_page_id || id == item_next_page_id;
-            text(dc, label, rect, pager && language == Language::en ? small : regular,
+            const bool collection_action = id == collection_add_id || id == collection_select_all_id;
+            text(dc, label, rect, (pager || collection_action) && language == Language::en ? small : regular,
                  disabled ? muted : hovered || pressed ? canvas : accent, DT_CENTER);
         }
         if ((draw.itemState & ODS_FOCUS) != 0) {
@@ -1045,25 +1184,174 @@ struct Window {
         return &*collection_progress->obtained[group];
     }
 
+    std::optional<std::size_t> collection_entry_at(int row) const {
+        if (row < 0 || static_cast<std::size_t>(row) >= collection_rows.size()) return {};
+        return collection_rows[static_cast<std::size_t>(row)];
+    }
+
+    CollectionEntries collection_selection() const {
+        CollectionEntries selected;
+        const auto count = static_cast<std::size_t>(ListView_GetSelectedCount(collection_list));
+        if (!count) return selected;
+        if (count == collection_rows.size()) {
+            for (const auto entry : collection_rows) selected.set(entry);
+            return selected;
+        }
+        for (int row = ListView_GetNextItem(collection_list, -1, LVNI_SELECTED); row >= 0;
+             row = ListView_GetNextItem(collection_list, row, LVNI_SELECTED)) {
+            if (const auto entry = collection_entry_at(row)) selected.set(*entry);
+        }
+        return selected;
+    }
+
+    const Item* collection_grant_item(const CollectionGrant& target) const {
+        const auto id = collection_grant_id(target.group, target.entry);
+        return id ? catalog_item_by_id(*id) : nullptr;
+    }
+
+    CollectionEntries missing_collection_entries() const {
+        CollectionEntries missing;
+        if (!collection_progress || !collection_progress->character_generation) return missing;
+        const auto* obtained = collection_result(selected_collection);
+        if (!obtained) return missing;
+        const auto group = static_cast<Collection>(selected_collection);
+        for (const auto entry : collection_rows) {
+            if (!obtained->test(entry) && collection_grant_item({group, entry, *collection_progress->character_generation}))
+                missing.set(entry);
+        }
+        return missing;
+    }
+
+    bool gesture_collection_complete() const {
+        if (selected_collection != collection_index(Collection::gestures)) return false;
+        const auto* obtained = collection_result(selected_collection);
+        return obtained && obtained->count() == collections[selected_collection].entries.size();
+    }
+
+    bool can_submit_gesture_sync() const {
+        return gesture_collection_complete() && collection_progress->character_generation &&
+               !grant_busy() && !close_after_work && (can_grant_gesture || !previous_status.writable);
+    }
+
+    const wchar_t* collection_action_label() const {
+        if (gesture_collection_complete()) return tr(L"同步动作记录", L"Sync Gesture Records");
+        if (selected_collection == collection_index(Collection::gestures)) return tr(L"解锁所选动作", L"Unlock Gestures");
+        if (selected_collection == collection_index(Collection::infusions)) return tr(L"添加所选宝石", L"Add Gems");
+        return tr(L"添加所选缺项", L"Add Selected");
+    }
+
+    RECT collection_receipt_bounds() const {
+        constexpr int content = rail_width + 26;
+        return bounds(content, height() - 109, width() - content - 26, 25);
+    }
+
+    void invalidate_collection_receipt() const {
+        if (page != Page::collections) return;
+        const RECT area = collection_receipt_bounds();
+        InvalidateRect(hwnd, &area, FALSE);
+    }
+
+    bool can_submit_collection_grants(const CollectionEntries& selected) const {
+        if (grant_busy() || close_after_work || selected.none()) return false;
+        if (!previous_status.writable) return true;
+        const auto first = std::ranges::find_if(collection_rows, [&](std::size_t entry) { return selected.test(entry); });
+        if (first == collection_rows.end() || !collection_progress || !collection_progress->character_generation) return false;
+        const auto* item = collection_grant_item(
+            {static_cast<Collection>(selected_collection), *first, *collection_progress->character_generation});
+        return item && grant_available_for(*item);
+    }
+
+    void update_collection_grant() {
+        if (page != Page::collections || !collection_add) return;
+        const auto missing = missing_collection_entries();
+        const auto selected = collection_selection();
+        const auto chosen = selected & missing;
+        collection_clear_selection = selected.any() && chosen == missing;
+        collection_add_caption = collection_action_label();
+        if (chosen.any()) {
+            collection_add_caption.append(tr(L"（", L" (")).append(std::to_wstring(chosen.count())).append(tr(L"）", L")"));
+        }
+        for (const int id : {collection_add_id, collection_select_all_id}) {
+            const HWND button = GetDlgItem(hwnd, id);
+            const auto* label = button_text(id);
+            if (input_value(button) == label) continue;
+            SetWindowTextW(button, label);
+            InvalidateRect(button, nullptr, FALSE);
+        }
+        set_enabled(collection_select_all, !close_after_work && (missing.any() || selected.any()));
+        set_enabled(collection_add, gesture_collection_complete() ? can_submit_gesture_sync()
+                                                                  : can_submit_collection_grants(chosen));
+    }
+
+    void toggle_collection_selection() {
+        if (page != Page::collections || close_after_work || collection_updating) return;
+        const auto missing = missing_collection_entries();
+        const auto selected = collection_selection();
+        const bool clear = selected.any() && (selected & missing) == missing;
+        if (missing.none() && !clear) return;
+        collection_updating = true;
+        if (clear) {
+            ListView_SetItemState(collection_list, -1, 0, LVIS_SELECTED);
+        } else if (missing.count() == collection_rows.size()) {
+            ListView_SetItemState(collection_list, -1, LVIS_SELECTED, LVIS_SELECTED);
+        } else {
+            ListView_SetItemState(collection_list, -1, 0, LVIS_SELECTED);
+            for (std::size_t row = 0; row < collection_rows.size(); ++row) {
+                if (missing.test(collection_rows[row]))
+                    ListView_SetItemState(collection_list, static_cast<int>(row), LVIS_SELECTED, LVIS_SELECTED);
+            }
+        }
+        collection_updating = false;
+        update_collection_grant();
+    }
+
+    void grant_selected_collection() {
+        if (page != Page::collections || !collection_progress || !collection_progress->character_generation) return;
+        if (gesture_collection_complete()) {
+            if (!can_submit_gesture_sync()) return;
+            submit_collection_action([generation = *collection_progress->character_generation](App& application) {
+                return application.sync_gesture_records(generation);
+            }, {L"正在同步动作记录…", L"Syncing gesture records…"},
+               {L"无法启动动作记录同步，请重试。", L"Could not start the gesture sync. Try again."});
+            return;
+        }
+        const auto selected = collection_selection() & missing_collection_entries();
+        if (!can_submit_collection_grants(selected)) return;
+        const auto group = static_cast<Collection>(selected_collection);
+        std::vector<CollectionGrant> grants;
+        grants.reserve(selected.count());
+        for (const auto entry : collection_rows) {
+            if (selected.test(entry)) grants.push_back({group, entry, *collection_progress->character_generation});
+        }
+        submit_collection_action([targets = std::move(grants)](App& application) mutable {
+            return application.grant_collection(std::move(targets));
+        }, {L"正在提交选中的收集缺项…", L"Submitting selected collection entries…"},
+           {L"无法开始批量添加，请重试。", L"Could not start the batch. Try again."});
+    }
+
     const wchar_t* collection_note() const {
         if (!collection_progress)
             return tr(L"载入游戏角色后可查看缺项。", L"Load a character to identify missing entries.");
         if (!collection_result(selected_collection))
             return tr(L"该项数据暂未读到，正在重试。", L"This collection could not be read. Retrying shortly.");
         if (selected_collection == collection_index(Collection::infusions))
-            return tr(L"按铁匠处完成的质变记录统计。", L"Uses completed infusions recorded by the game.");
+            return tr(L"拿到宝石后，在铁匠处完成对应质变才计入成就。",
+                      L"Use the gem at a blacksmith to complete the infusion and advance the achievement.");
+        if (gesture_collection_complete())
+            return tr(L"动作已集齐。同步记录后，可在 Steam 核对成就状态。",
+                      L"All gestures collected. After syncing, check the achievement in Steam.");
         if (selected_collection == collection_index(Collection::gestures))
             return tr(L"按当前角色已解锁的动作统计。", L"Uses the current character's unlocked gestures.");
         return tr(L"按当前角色的随身背包与库存箱统计。", L"Counts the current character's inventory and storage box.");
     }
 
-    void update_collection_view(bool reset_rows = false) {
+    void update_collection_view(bool reset_rows = false, bool refresh_labels = false) {
         for (std::size_t i = 0; i < collections.size(); ++i) {
             const auto& definition = collections[i];
             const auto* obtained = collection_result(i);
             std::wstring count = obtained ? std::to_wstring(obtained->count()) : L"—";
             count += L" / " + std::to_wstring(definition.entries.size());
-            if (reset_rows || collection_counts[i] != count) {
+            if (reset_rows || refresh_labels || collection_counts[i] != count) {
                 collection_counts[i] = std::move(count);
                 const std::wstring caption = std::wstring(definition.title.get(language)) + L"  " + collection_counts[i];
                 SetWindowTextW(collection_groups[i], caption.c_str());
@@ -1078,16 +1366,28 @@ struct Window {
         rows.reserve(size);
         for (std::size_t i = 0; i < size; ++i)
             if (!collection_missing_only || !obtained || !obtained->test(i)) rows.push_back(i);
-        const auto old_size = collection_rows.size();
-        collection_rows = std::move(rows);
-        if (old_size != collection_rows.size()) {
-            ListView_SetItemCountEx(collection_list, static_cast<int>(collection_rows.size()),
-                                    LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
-        }
-        if (reset_rows && !collection_rows.empty()) {
+        const auto old_selection = reset_rows ? CollectionEntries{} : collection_selection();
+        const auto prior_selection = obtained && !refresh_labels ? old_selection & ~*obtained : old_selection;
+        if (reset_rows || rows != collection_rows || prior_selection != old_selection) {
+            const auto prior_focus = reset_rows ? std::nullopt
+                : collection_entry_at(ListView_GetNextItem(collection_list, -1, LVNI_FOCUSED));
+            const auto old_size = collection_rows.size();
+            collection_updating = true;
             ListView_SetItemState(collection_list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
-            ListView_EnsureVisible(collection_list, 0, FALSE);
+            collection_rows = std::move(rows);
+            if (old_size != collection_rows.size())
+                ListView_SetItemCountEx(collection_list, static_cast<int>(collection_rows.size()),
+                                        LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
+            for (std::size_t row = 0; row < collection_rows.size(); ++row) {
+                const auto entry = collection_rows[row];
+                UINT state = prior_selection.test(entry) ? LVIS_SELECTED : 0;
+                if (prior_focus == entry) state |= LVIS_FOCUSED;
+                if (state) ListView_SetItemState(collection_list, static_cast<int>(row), state, LVIS_SELECTED | LVIS_FOCUSED);
+            }
+            if (reset_rows && !collection_rows.empty()) ListView_EnsureVisible(collection_list, 0, FALSE);
+            collection_updating = false;
         }
+        update_collection_grant();
         if (page == Page::collections) {
             InvalidateRect(collection_list, nullptr, FALSE);
             const RECT heading_area = bounds(rail_width + 26 + collection_sidebar_width + collection_gap, 144,
@@ -1102,6 +1402,260 @@ struct Window {
         const auto& name = language == Language::en ? item.name_en : item.name_zh;
         const auto& alternate = language == Language::en ? item.name_zh : item.name_en;
         return name.empty() ? alternate : name;
+    }
+
+    std::array<const wchar_t*, 6> inventory_column_names() const {
+        return {tr(L"物品", L"Item"), tr(L"持有", L"Owned"), tr(L"已装备", L"Equipped"),
+                tr(L"可出售", L"Sellable"), tr(L"单价（魂）", L"Souls Each"), tr(L"已选", L"Selected")};
+    }
+
+    std::array<int, 6> inventory_column_widths() const {
+        constexpr int narrow = std::accumulate(inventory_count_columns.begin(), inventory_count_columns.end(), 0);
+        const int scrollbar = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
+        return {sx(width() - rail_width - 52 - narrow) - scrollbar - sx(4), sx(inventory_count_columns[0]),
+                sx(inventory_count_columns[1]), sx(inventory_count_columns[2]), sx(inventory_count_columns[3]),
+                sx(inventory_count_columns[4])};
+    }
+
+    void update_inventory_headers() {
+        const auto labels = inventory_column_names();
+        for (int i = 0; i < static_cast<int>(labels.size()); ++i) {
+            LVCOLUMNW column{};
+            column.mask = LVCF_TEXT;
+            column.pszText = const_cast<wchar_t*>(labels[i]);
+            ListView_SetColumn(inventory_list, i, &column);
+        }
+    }
+
+    const InventoryGroup* inventory_row(int row) const {
+        if (!inventory_view || row < 0 || static_cast<std::size_t>(row) >= inventory_rows.size()) return nullptr;
+        return &inventory_view->rows[inventory_rows[static_cast<std::size_t>(row)]];
+    }
+
+    const InventoryGroup* selected_inventory() const {
+        return inventory_row(ListView_GetNextItem(inventory_list, -1, LVNI_SELECTED));
+    }
+
+    std::optional<std::uint32_t> selected_inventory_id() const {
+        const auto* selected = selected_inventory();
+        return selected ? std::make_optional(selected->id) : std::nullopt;
+    }
+
+    const SaleLine* inventory_batch_line(std::uint32_t id) const {
+        const auto line = std::ranges::lower_bound(inventory_batch, id, {}, [](const SaleLine& entry) { return entry.item.id; });
+        return line != inventory_batch.end() && line->item.id == id ? &*line : nullptr;
+    }
+
+    const Item* catalog_item_by_id(std::uint32_t id) const {
+        const auto item = std::ranges::lower_bound(inventory_names, id, {}, &Item::id);
+        return item != inventory_names.end() && (*item)->id == id ? *item : nullptr;
+    }
+
+    std::wstring inventory_name(std::uint32_t id) const {
+        if (const auto* item = catalog_item_by_id(id)) return std::wstring(display_name(*item, language));
+        const auto level = id % 100;
+        if ((id >> 28) == 0 && level >= 1 && level <= 10) {
+            if (const auto* base = catalog_item_by_id(id - level))
+                return std::wstring(display_name(*base, language)) + L" +" + std::to_wstring(level);
+        }
+        wchar_t label[14]{};
+        std::swprintf(label, std::size(label), L"ID %08X", static_cast<unsigned>(id));
+        return label;
+    }
+
+    std::wstring inventory_name(const InventoryGroup& item) const {
+        auto name = inventory_name(item.id);
+        if (item.rarity == WeaponRarity::rare) name += tr(L"（稀有）", L" (Rare)");
+        return name;
+    }
+
+    unsigned inventory_amount(const InventoryGroup* selected) const {
+        if (!selected || !selected->sellable || selected->price < 0) return 0;
+        const auto amount = read_number(inventory_quantity, true);
+        if (!amount || *amount < 1 || *amount > selected->sellable) return 0;
+        return static_cast<unsigned>(*amount);
+    }
+
+    void update_inventory_controls() {
+        if (!inventory_sell || page != Page::inventory) return;
+        const auto* selected = selected_inventory();
+        const bool reviewing = !inventory_batch.empty();
+        const bool editing = !inventory_submitting && !close_after_work;
+        set_enabled(inventory_filter, inventory_view.has_value());
+        set_enabled(inventory_select_all, editing && (reviewing || (inventory_view &&
+            std::ranges::any_of(inventory_view->rows, [this](const auto& item) { return can_bulk_select(item, inventory_include_rare); }))));
+        set_enabled(inventory_rare, editing);
+        set_enabled(inventory_quantity, editing && can_sell && selected && selected->sellable);
+        set_enabled(inventory_bulk_item, editing && selected && (inventory_batch_line(selected->id) ||
+                                                                can_bulk_select(*selected, inventory_include_rare)));
+        set_enabled(inventory_sell, editing && can_sell && (reviewing || inventory_amount(selected)));
+        for (const auto& [control, visible] : {std::pair{inventory_quantity, !reviewing},
+                                              std::pair{inventory_bulk_item, reviewing}}) {
+            const bool shown = (GetWindowLongPtrW(control, GWL_STYLE) & WS_VISIBLE) != 0;
+            if (shown != visible) ShowWindow(control, visible ? SW_SHOWNA : SW_HIDE);
+        }
+        for (int id : {inventory_filter_id, inventory_select_all_id, inventory_rare_id, inventory_sell_id,
+                       inventory_bulk_item_id}) {
+            const auto label = button_text(id);
+            const HWND control = GetDlgItem(hwnd, id);
+            if (input_value(control) != label) SetWindowTextW(control, label);
+        }
+        const int content = rail_width + 26;
+        const RECT top = bounds(content, 179, width() - content - 26, 32);
+        const RECT bottom = bounds(content, height() - 122, width() - content - 26, 76);
+        InvalidateRect(hwnd, &top, FALSE);
+        InvalidateRect(hwnd, &bottom, FALSE);
+    }
+
+    void rebuild_inventory_rows(std::optional<std::uint32_t> selected_id, bool reveal_selection = false) {
+        inventory_updating = true;
+        const auto old_size = inventory_rows.size();
+        const int old_selection = ListView_GetNextItem(inventory_list, -1, LVNI_SELECTED);
+        ListView_SetItemState(inventory_list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        inventory_rows.clear();
+        int selected_row = -1;
+        if (inventory_view) {
+            inventory_rows.reserve(inventory_view->rows.size());
+            for (std::size_t i = 0; i < inventory_view->rows.size(); ++i) {
+                const auto& item = inventory_view->rows[i];
+                if (inventory_batch.empty() && inventory_sellable_only && !item.sellable) continue;
+                if (!inventory_batch.empty() && inventory_review_batch && !inventory_batch_line(item.id)) continue;
+                if (selected_id == item.id) selected_row = static_cast<int>(inventory_rows.size());
+                inventory_rows.push_back(i);
+            }
+        }
+        if (inventory_rows.size() != old_size)
+            ListView_SetItemCountEx(inventory_list, static_cast<int>(inventory_rows.size()),
+                                   LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
+        if (selected_row >= 0) {
+            ListView_SetItemState(inventory_list, selected_row, LVIS_SELECTED, LVIS_SELECTED);
+        } else {
+            set_input_value(inventory_quantity, 1, true);
+        }
+        if (reveal_selection && !inventory_rows.empty()) {
+            const int row = selected_row >= 0 ? selected_row
+                : std::clamp(old_selection, 0, static_cast<int>(inventory_rows.size()) - 1);
+            ListView_EnsureVisible(inventory_list, row, FALSE);
+        }
+        inventory_updating = false;
+        InvalidateRect(inventory_list, nullptr, FALSE);
+        update_inventory_controls();
+    }
+
+    void refresh_inventory_batch() {
+        if (inventory_batch.empty()) inventory_review_batch = false;
+        inventory_batch_totals = sale_totals(inventory_batch);
+        rebuild_inventory_rows(selected_inventory_id(), true);
+    }
+
+    void select_inventory_extras() {
+        if (!inventory_view || inventory_submitting || close_after_work) return;
+        if (inventory_batch.empty()) {
+            inventory_batch = bulk_sale_lines(inventory_view->rows, inventory_include_rare);
+            inventory_review_batch = true;
+        } else {
+            inventory_batch.clear();
+        }
+        refresh_inventory_batch();
+    }
+
+    void toggle_inventory_rare() {
+        if (inventory_submitting || close_after_work) return;
+        inventory_include_rare = !inventory_include_rare;
+        if (inventory_view && !inventory_batch.empty()) {
+            if (inventory_include_rare) {
+                for (const auto& item : inventory_view->rows)
+                    if (item.rarity == WeaponRarity::rare && can_bulk_select(item, true))
+                        inventory_batch.push_back({item, item.sellable});
+                std::ranges::sort(inventory_batch, {}, [](const SaleLine& line) { return line.item.id; });
+            } else {
+                std::erase_if(inventory_batch, [](const SaleLine& line) { return line.item.rarity == WeaponRarity::rare; });
+            }
+            refresh_inventory_batch();
+        } else {
+            update_inventory_controls();
+        }
+        InvalidateRect(inventory_rare, nullptr, FALSE);
+    }
+
+    void toggle_inventory_batch_item() {
+        const auto* item = selected_inventory();
+        if (!item || inventory_batch.empty() || inventory_submitting || close_after_work) return;
+        const auto line = std::ranges::lower_bound(inventory_batch, item->id, {}, [](const SaleLine& entry) { return entry.item.id; });
+        if (line != inventory_batch.end() && line->item.id == item->id) inventory_batch.erase(line);
+        else if (can_bulk_select(*item, inventory_include_rare)) inventory_batch.insert(line, {*item, item->sellable});
+        refresh_inventory_batch();
+    }
+
+    void show_inventory(std::optional<InventoryView> view) {
+        if (inventory_view == view) return;
+        const bool same_owner = view && inventory_view && view->owner == inventory_view->owner;
+        const auto selected = same_owner ? selected_inventory_id() : std::nullopt;
+        const bool matches = same_owner && std::ranges::all_of(inventory_batch, [&](const SaleLine& line) {
+            const auto current = std::ranges::lower_bound(view->rows, line.item.id, {}, &InventoryGroup::id);
+            return current != view->rows.end() && *current == line.item;
+        });
+        if (!inventory_batch.empty() && !matches) {
+            inventory_batch.clear();
+            inventory_batch_totals = {};
+            inventory_review_batch = false;
+            show_sale_receipt({false, {L"背包已变化，请重新选择要出售的装备。",
+                                      L"Inventory changed. Select the equipment again."}});
+        }
+        inventory_view = std::move(view);
+        rebuild_inventory_rows(selected);
+    }
+
+    void paint_inventory(HDC dc, int content, int w, int h) const {
+        const auto count = std::to_wstring(inventory_rows.size());
+        const std::wstring summary = !inventory_view ? tr(L"载入角色后读取随身背包", L"Load a character to view carried items")
+            : inventory_review_batch ? count + tr(L" 种已选装备", inventory_rows.size() == 1 ? L" selected type" : L" selected types")
+                                     : count + tr(L" 种随身物品", inventory_rows.size() == 1 ? L" carried item type" : L" carried item types");
+        text(dc, summary, bounds(content, 179, w - content - 26, 32), regular, secondary);
+        const RECT header = bounds(content, 213, w - content - 26, 28);
+        fill(dc, header, rail);
+        stroke(dc, header, line_color);
+        const auto labels = inventory_column_names();
+        const auto widths = inventory_column_widths();
+        LONG x = header.left;
+        for (std::size_t i = 0; i < labels.size(); ++i) {
+            text(dc, labels[i], {x + sx(6), header.top, x + widths[i] - sx(5), header.bottom},
+                 small, secondary, i == 0 ? DT_LEFT : DT_RIGHT);
+            x += widths[i];
+        }
+        const auto* item = selected_inventory();
+        const bool reviewing = !inventory_batch.empty();
+        const auto amount = reviewing ? 0 : inventory_amount(item);
+        std::wstring hint;
+        if (reviewing) {
+            const auto count = std::to_wstring(inventory_batch_totals.quantity);
+            const auto souls = std::to_wstring(inventory_batch_totals.souls);
+            hint = language == Language::en ? count + L" selected · " + souls + L" souls"
+                                            : L"已选 " + count + L" 件 · 预计 " + souls + L" 魂";
+            if (!previous_status.writable)
+                hint += tr(L"（待启用修改）", L" (enable mods to sell)");
+        } else if (item && item->sellable && !previous_status.writable)
+            hint = tr(L"启用离线修改后可出售", L"Enable Offline Mods to sell");
+        else if (amount) {
+            const auto total = std::to_wstring(static_cast<std::int64_t>(item->price) * amount);
+            hint = tr(L"预计获得 ", L"Estimated: ") + total + tr(L" 魂", L" souls");
+        } else if (item && item->sellable) {
+            hint = tr(L"请输入 1 至 ", L"Enter a quantity from 1 to ") + std::to_wstring(item->sellable);
+        } else if (inventory_view) {
+            hint = item ? tr(L"此物品没有可售的重复件", L"No sellable extras for this item")
+                        : tr(L"选择要出售的重复装备", L"Select extra equipment to sell");
+        }
+        text(dc, hint, bounds(content, h - 112, w - content - 297, 33), reviewing ? small : regular,
+             reviewing || amount ? primary : muted);
+        if (!reviewing) text(dc, tr(L"数量", L"Qty"), bounds(w - 279, h - 112, 38, 33), small, secondary);
+        text(dc, inventory_receipt.get(language), bounds(content, h - 75, w - content - 26, 24),
+             small, inventory_receipt_ok ? live : accent);
+    }
+
+    void show_sale_receipt(const Result& result) {
+        inventory_receipt = result.message;
+        inventory_receipt_ok = result.ok;
+        update_inventory_controls();
     }
 
     std::optional<std::size_t> catalog_index(int row) const {
@@ -1130,12 +1684,24 @@ struct Window {
     }
 
     void update_grant() {
+        update_collection_grant();
         if (page != Page::items) return;
         const Item* item = selected_item();
         const bool selection_current = !filter_pending && !queued_item_page && item;
+        const auto label = button_text(grant_id);
+        if (input_value(grant) != label) {
+            SetWindowTextW(grant, label);
+            InvalidateRect(grant, nullptr, FALSE);
+        }
         set_enabled(quantity, selection_current && item_accepts_quantity(item->id));
-        set_enabled(grant, selection_current && (can_grant || !previous_status.writable) && !grant_request &&
+        set_enabled(grant, selection_current && (grant_available_for(*item) || !previous_status.writable) && !grant_busy() &&
                            !close_after_work);
+    }
+
+    bool grant_busy() const { return grant_request.has_value() || collection_grant_queued || grant_readback_pending; }
+
+    bool grant_available_for(const Item& item) const {
+        return is_gesture_catalog_id(item.id) ? can_grant_gesture : can_grant;
     }
 
     void update_selection() {
@@ -1410,9 +1976,25 @@ struct Window {
         if (!SetTimer(hwnd, item_page_timer, ui_frame_ms, nullptr)) apply_item_page();
     }
 
-    void defer_item_filter(item_timing::Time input) {
+    static LRESULT CALLBACK search_input_proc(HWND control, UINT message, WPARAM wparam, LPARAM lparam,
+                                               UINT_PTR id, DWORD_PTR reference) {
+        auto& window = *reinterpret_cast<Window*>(reference);
+        if (message == WM_NCDESTROY) RemoveWindowSubclass(control, search_input_proc, id);
+        if (message == WM_IME_STARTCOMPOSITION) {
+            window.search_composing = true;
+            KillTimer(window.hwnd, item_filter_timer);
+            window.defer_item_filter(item_timing::now());
+        }
+        const auto result = DefSubclassProc(control, message, wparam, lparam);
+        if (message == WM_IME_ENDCOMPOSITION && std::exchange(window.search_composing, false))
+            window.defer_item_filter(item_timing::now(), true);
+        return result;
+    }
+
+    void defer_item_filter(item_timing::Time input, bool resume = false) {
         filter_input = input;
-        if (!filter_pending) {
+        const bool newly_pending = !filter_pending;
+        if (newly_pending) {
             cancel_item_scroll();
             filter_pending = true;
             cancel_item_page();
@@ -1421,27 +2003,26 @@ struct Window {
             update_item_pager();
             update_grant();
         }
-        if (!moving_or_sizing && !SetTimer(hwnd, item_filter_timer, item_filter_delay_ms, nullptr))
+        if ((newly_pending || resume) && !moving_or_sizing && !search_composing &&
+            !SetTimer(hwnd, item_filter_timer, item_filter_delay_ms, nullptr))
             filter_items(ItemFilter::search, input);
         item_timing::mark("search.input_feedback", input);
     }
 
     void filter_items(ItemFilter trigger = ItemFilter::initial, item_timing::Time input_time = {}) {
+        if (search_composing) return;
         cancel_item_scroll();
         KillTimer(hwnd, item_filter_timer);
         cancel_item_page();
         if (trigger == ItemFilter::search) item_timing::mark("search.debounce", input_time);
         const auto scan_start = item_timing::now();
         const int selected = static_cast<int>(SendMessageW(category, CB_GETCURSEL, 0, 0));
-        const std::wstring input = lowercase(input_value(search));
-        const auto first = input.find_first_not_of(L" \t");
-        const auto query = first == std::wstring::npos ? std::wstring_view{} :
-            std::wstring_view(input).substr(first, input.find_last_not_of(L" \t") - first + 1);
+        const auto query = make_catalog_search_query(input_value(search));
         next_filtered.clear();
         for (std::size_t i = 0; i < catalog_rows.size(); ++i) {
             const auto& row = catalog_rows[i];
             if (selected > 0 && row.category_index != selected) continue;
-            if (!query.empty() && row.search_key.find(query) == std::wstring::npos) continue;
+            if (!catalog_matches(row.search_key, query)) continue;
             next_filtered.push_back(i);
         }
         if (trigger != ItemFilter::initial)
@@ -1499,15 +2080,17 @@ struct Window {
             if (existing == categories.end()) categories.push_back(item.category);
             const auto category_zh = category_label(item.category, Language::zh);
             const auto category_en = category_label(item.category, Language::en);
-            const auto id = item_hex(item.id);
-            std::wstring key;
-            key.reserve(item.name_en.size() + item.name_zh.size() + item.category.size() +
-                        category_zh.size() + category_en.size() + 15);
-            key.append(item.name_en).append(L" ").append(item.name_zh).append(L" ");
-            key.append(item.category).append(L" ").append(category_zh).append(L" ").append(category_en)
-                .append(L" 0x").append(id.data());
+            const auto native_id = is_gesture_catalog_id(item.id) ? item.id & 0xffffu : item.id;
+            const auto id = item_hex(native_id);
+            const auto hex_search = std::wstring(L"0x") + id.data();
+            const auto decimal_search = std::to_wstring(native_id);
+            const auto ammo_alias = item.category == L"Ammunition" ? L"Arrows and Bolts" : L"";
+            // Players also use 余烬 for the consumable that this game calls 余火.
+            const auto ember_alias = item.id == 0x400001f4 ? L"余烬" : L"";
+            auto key = make_catalog_search_key({item.name_en, item.name_zh, category_zh, category_en, item.category,
+                                                hex_search, decimal_search, ammo_alias, ember_alias});
             catalog_rows.push_back({display_name(item, Language::zh), display_name(item, Language::en),
-                                    category_zh, category_en, id, lowercase(std::move(key)), category_index});
+                                    category_zh, category_en, id, std::move(key), category_index});
         }
         item_timing::mark("catalog.search_fields", search_fields_start);
         catalog_ready = true;
@@ -1527,7 +2110,7 @@ struct Window {
 
     void update_search_prompt() {
         SendMessageW(search, EM_SETCUEBANNER, FALSE,
-                     reinterpret_cast<LPARAM>(tr(L"搜索物品名称或 ID", L"Search item name or ID")));
+                     reinterpret_cast<LPARAM>(tr(L"名称、拼音、分类或 ID", L"Name, pinyin, category, or ID")));
     }
 
     void update_attribute_prompts() {
@@ -1603,9 +2186,12 @@ struct Window {
         for (std::size_t i = 0; i < nav.size(); ++i) SetWindowTextW(nav[i], pages[i].nav.get(language));
         for (std::size_t i = 0; i < buttons.size(); ++i) update_feature_button(i);
         for (const int id : {unlock_id, language_id, grant_id, item_previous_page_id, item_next_page_id,
-                             hotkey_toggle_id, apply_attributes_id, github_id, collection_filter_id})
+                             hotkey_toggle_id, apply_attributes_id, github_id, collection_filter_id,
+                             inventory_filter_id, inventory_sell_id, inventory_select_all_id,
+                             inventory_rare_id, inventory_bulk_item_id})
             SetDlgItemTextW(hwnd, id, button_text(id));
-        update_collection_view(true);
+        update_collection_view(false, true);
+        update_inventory_headers();
         update_hotkey_labels();
         update_search_prompt();
         update_attribute_prompts();
@@ -1626,11 +2212,19 @@ struct Window {
             report({false, {L"语言已切换，但无法保存语言设置。", L"Language changed, but the setting could not be saved."}});
     }
 
-    void sync_app_view(bool grant_available, item_timing::Time finished = {}) {
+    void sync_app_view(bool grant_available, bool gesture_available, bool grant_pending, item_timing::Time finished = {}) {
         can_grant = grant_available;
+        can_grant_gesture = gesture_available;
+        grant_readback_pending = grant_pending;
         if (const auto receipt = app.take_grant_receipt()) {
             item_timing::mark("grant.delayed.delivery", finished);
+            next_collection_sample = 0;
             show_grant_receipt(*receipt, true);
+        } else if (grant_from_collection && grant_pending) {
+            if (auto progress = app.collection_grant_progress(); progress && *progress != item_receipt_message) {
+                next_collection_sample = 0;
+                show_grant_receipt({false, std::move(*progress)});
+            }
         }
         const Status& status = app.status();
         const bool connection_changed = status.writable != previous_status.writable ||
@@ -1663,6 +2257,9 @@ struct Window {
         }
         set_enabled(speed, !app.requested(Action::speed));
         update_grant();
+        const bool sale_available = app.can_sell_inventory();
+        if (std::exchange(can_sell, sale_available) != sale_available || connection_changed) update_inventory_controls();
+        if (const auto receipt = app.take_sale_receipt()) show_sale_receipt(*receipt);
     }
 
     void report(Result result, HWND input = nullptr, bool integral = true) {
@@ -1681,6 +2278,12 @@ struct Window {
 
     void refresh_grant_receipt() {
         if (item_receipt_message.empty()) return;
+        invalidate_collection_receipt();
+        if (grant_from_collection) {
+            SetWindowTextW(item_receipt, L"");
+            ShowWindow(item_receipt, SW_HIDE);
+            return;
+        }
         std::wstring label = item_receipt_message.get(language);
         if (receipt_item) label.append(L"  ·  ").append(display_name(*receipt_item, language));
         SetWindowTextW(item_receipt, label.c_str());
@@ -1709,16 +2312,22 @@ struct Window {
         const auto now = GetTickCount64();
         const auto visit = kind == AppWork::poll && page == Page::collections && now >= next_collection_sample
             ? std::make_optional(collection_visit) : std::nullopt;
-        auto run = [application = &app, kind, operation = std::move(operation), sample_attributes, visit] {
+        const auto inventory_sample = page == Page::inventory &&
+            (kind == AppWork::sale || (kind == AppWork::poll && now >= next_inventory_sample))
+            ? std::make_optional(inventory_visit) : std::nullopt;
+        auto run = [application = &app, operation = std::move(operation), sample_attributes, visit, inventory_sample] {
             AppUpdate update;
             if (operation) update.result = operation(*application);
             else application->poll();
-            if (kind == AppWork::grant) update.grant_pending = application->grant_pending();
+            update.grant_pending = application->grant_pending();
             update.attributes_sampled = sample_attributes;
             if (sample_attributes) update.attributes = application->read_attributes();
             update.collection_visit = visit;
             if (visit) update.collections = application->read_collections();
+            update.inventory_visit = inventory_sample;
+            if (inventory_sample) update.inventory = application->read_inventory();
             update.can_grant = application->can_grant();
+            update.can_grant_gesture = application->can_grant_gesture();
             update.finished = item_timing::now();
             return update;
         };
@@ -1733,6 +2342,7 @@ struct Window {
         app_work_kind = kind;
         feature_feedback = feedback;
         if (visit) next_collection_sample = now + collection_sample_ms;
+        if (inventory_sample) next_inventory_sample = now + inventory_sample_ms;
         return true;
     }
 
@@ -1746,10 +2356,13 @@ struct Window {
         const bool already_closing = std::exchange(close_after_work, true);
         app_commands.clear();
         if (!app_work.valid() || app_work_kind != AppWork::grant) grant_request.reset();
+        if (!app_work.valid() || app_work_kind != AppWork::collection_grant) collection_grant_queued = false;
+        if (!app_work.valid() || app_work_kind != AppWork::sale) inventory_submitting = false;
         if (!app_work.valid() || app_work_kind != AppWork::attributes) set_attribute_submission_pending(false);
         if (app_work.valid()) {
             if (!already_closing) {
                 update_grant();
+                update_inventory_controls();
                 report({false, {L"等待当前操作完成后关闭。", L"Waiting for the current operation before closing."}});
             }
             return;
@@ -1769,9 +2382,14 @@ struct Window {
             update = app_work.get();
         } catch (...) {
             update.can_grant = app.can_grant();
+            update.can_grant_gesture = app.can_grant_gesture();
+            update.grant_pending = app.grant_pending();
             if (kind == AppWork::grant)
                 update.result = Result{false, {L"添加结果未能确认，请先核对游戏库存。",
                                                L"Addition could not be verified. Check the in-game inventory."}};
+            else if (kind == AppWork::sale)
+                update.result = Result{false, {L"未能确认出售。请先核对游戏内背包和魂数。",
+                                               L"The sale could not be verified. Check inventory and souls in-game."}};
             else if (kind == AppWork::attributes)
                 update.result = Result{false, {L"未能确认属性修改结果，请核对当前数值。",
                                                L"The attribute change could not be verified. Check the current values."}};
@@ -1784,13 +2402,15 @@ struct Window {
                 DestroyWindow(hwnd);
                 return;
             }
-            sync_app_view(update.can_grant, update.finished);
+            sync_app_view(update.can_grant, update.can_grant_gesture, update.grant_pending, update.finished);
+            update_inventory_controls();
             if (update.result) report(std::move(*update.result));
             return;
         }
         if (kind == AppWork::grant) {
             const auto request = std::exchange(grant_request, std::nullopt);
             if (request && update.result) {
+                next_collection_sample = 0;
                 item_timing::mark("grant.completed.delivery", update.finished);
                 const auto& result = *update.result;
                 if (result.ok && result.amount && !filter_pending && selected_item() == request->item &&
@@ -1799,23 +2419,34 @@ struct Window {
                 show_grant_receipt(result, !update.grant_pending);
             }
         }
+        if (kind == AppWork::collection_grant) {
+            collection_grant_queued = false;
+            next_collection_sample = 0;
+            if (update.result && !update.grant_pending) show_grant_receipt(*update.result, true);
+        }
         if (kind == AppWork::attributes) set_attribute_submission_pending(false);
+        if (kind == AppWork::sale) inventory_submitting = false;
         if (close_after_work) {
             grant_request.reset();
             close();
             return;
         }
-        sync_app_view(update.can_grant, update.finished);
+        sync_app_view(update.can_grant, update.can_grant_gesture, update.grant_pending, update.finished);
         if (update.attributes_sampled) {
             const bool refresh = kind == AppWork::attributes || feedback.reset_attributes;
             show_attributes(update.attributes, refresh && update.result && update.result->ok);
         }
         if (page == Page::collections && update.collection_visit == collection_visit &&
             update.collections != collection_progress) {
+            const auto old_generation = collection_progress ? collection_progress->character_generation : std::nullopt;
+            const auto new_generation = update.collections ? update.collections->character_generation : std::nullopt;
             collection_progress = std::move(update.collections);
-            update_collection_view();
+            update_collection_view(old_generation != new_generation);
         }
-        if (update.result && kind != AppWork::grant)
+        if (page == Page::inventory && update.inventory_visit == inventory_visit)
+            show_inventory(std::move(update.inventory));
+        if (kind == AppWork::sale && update.result) show_sale_receipt(*update.result);
+        else if (update.result && kind != AppWork::grant && kind != AppWork::collection_grant)
             report(std::move(*update.result), feedback.input, feedback.integral);
         while (!app_work.valid() && !app_commands.empty()) {
             auto command = std::move(app_commands.front());
@@ -1834,7 +2465,7 @@ struct Window {
             report({false, {L"暂时无法执行操作，请重试。", L"Unable to start the operation. Try again."}});
     }
 
-    bool confirm(const wchar_t* title, const wchar_t* message) {
+    bool confirm(const wchar_t* title, const wchar_t* message, const wchar_t* details = nullptr) {
         if (confirming) return false;
         const TASKDIALOG_BUTTON buttons[] = {{IDYES, tr(L"是", L"Yes")}, {IDNO, tr(L"否", L"No")}};
         TASKDIALOGCONFIG dialog{};
@@ -1844,6 +2475,9 @@ struct Window {
         dialog.pszWindowTitle = title;
         dialog.pszMainIcon = TD_WARNING_ICON;
         dialog.pszContent = message;
+        dialog.pszExpandedInformation = details;
+        dialog.pszCollapsedControlText = tr(L"查看明细", L"Show Details");
+        dialog.pszExpandedControlText = tr(L"收起明细", L"Hide Details");
         dialog.cButtons = static_cast<UINT>(std::size(buttons));
         dialog.pButtons = buttons;
         dialog.nDefaultButton = IDNO;
@@ -1854,6 +2488,56 @@ struct Window {
         if (FAILED(result))
             report({false, {L"无法打开确认对话框。", L"Unable to open the confirmation dialog."}});
         return SUCCEEDED(result) && choice == IDYES;
+    }
+
+    void sell_selected_inventory() {
+        if (!inventory_view || !can_sell || inventory_submitting || close_after_work) return;
+        const bool bulk = !inventory_batch.empty();
+        SaleRequest request{inventory_view->owner, inventory_batch};
+        if (!bulk) {
+            const auto* selected = selected_inventory();
+            const auto amount = inventory_amount(selected);
+            if (!amount) return;
+            request.lines.push_back({*selected, amount});
+        }
+        const auto totals = sale_totals(request.lines);
+        const auto count = std::to_wstring(totals.quantity);
+        const auto total = std::to_wstring(totals.souls);
+        std::wstring message;
+        std::wstring details;
+        if (bulk) {
+            const auto types = std::to_wstring(request.lines.size());
+            message = language == Language::en ? L"Sell " + count + L" items across " + types + L" types for " + total + L" souls?"
+                                               : L"出售已选的 " + types + L" 种装备，共 " + count + L" 件，预计获得 " + total + L" 魂？";
+            constexpr std::size_t visible_lines = 8;
+            for (std::size_t i = 0; i < std::min(visible_lines, request.lines.size()); ++i) {
+                const auto& line = request.lines[i];
+                details += inventory_name(line.item) + L" ×" + std::to_wstring(line.quantity) + L"\n";
+            }
+            if (request.lines.size() > visible_lines)
+                details += tr(L"完整清单可在背包页的「只看已选」中查看。",
+                              L"Use Show Selected on the Inventory page to review the full list.");
+        } else {
+            const auto name = inventory_name(request.lines.front().item);
+            message = language == Language::en ? L"Sell " + name + L" ×" + count + L" for " + total + L" souls?"
+                                               : L"出售「" + name + L"」×" + count + L"，获得 " + total + L" 魂？";
+        }
+        if (!confirm(tr(L"确认远程出售", L"Confirm Remote Sale"), message.c_str(), bulk ? details.c_str() : nullptr)) return;
+        if (close_after_work) return;
+        inventory_submitting = true;
+        if (bulk) {
+            inventory_batch.clear();
+            refresh_inventory_batch();
+        }
+        show_sale_receipt({true, {L"正在出售并核对背包和魂数…", L"Selling and checking inventory and souls…"}});
+        when_app_idle([this, request = std::move(request)]() mutable {
+            if (start_app_task(AppWork::sale, [request = std::move(request)](App& application) mutable {
+                    return application.sell_inventory(std::move(request));
+                }))
+                return;
+            inventory_submitting = false;
+            show_sale_receipt({false, {L"暂时无法提交出售，请重试。", L"Unable to submit the sale. Try again."}});
+        });
     }
 
     void activate(std::size_t index, bool from_hotkey = false) {
@@ -1919,42 +2603,77 @@ struct Window {
     }
 
     void grant_selected() {
-        const auto clicked = item_timing::now();
-        if (page != Page::items || filter_pending || refiltering || queued_item_page || grant_request || close_after_work) return;
+        if (page != Page::items || filter_pending || refiltering || queued_item_page || grant_busy() || close_after_work) return;
         update_selection();
         const Item* item = selected_item();
         if (!item) return;
-        if (!previous_status.writable) {
-            receipt_item = item;
-            show_grant_receipt({false, {L"请先启用离线修改并载入角色，再添加选中的物品。",
-                                        L"Enable Offline Mods and load a character before adding this item."}});
-            return;
-        }
-        if (!can_grant) return;
         double count = 1;
-        if (item_accepts_quantity(item->id) && !normalize_input(quantity, 1, 999, true, count)) {
+        if (previous_status.writable && item_accepts_quantity(item->id) &&
+            !normalize_input(quantity, 1, 999, true, count)) {
+            grant_from_collection = false;
             receipt_item = item;
             show_grant_receipt({false, {L"请输入整数物品数量。", L"Enter a whole number of items."}});
             return;
         }
-        receipt_item = item;
+        submit_grant(*item, static_cast<int>(count));
+    }
+
+    void submit_grant(const Item& item, int count) {
+        if (grant_busy() || close_after_work) return;
+        const auto clicked = item_timing::now();
+        grant_from_collection = false;
+        receipt_item = &item;
+        if (!previous_status.writable) {
+            show_grant_receipt({false, {L"请先启用离线修改并载入角色。", L"Enable Offline Mods and load a character first."}});
+            return;
+        }
+        if (!grant_available_for(item)) {
+            show_grant_receipt({false, {L"当前会话暂不可提交，请稍后重试。", L"The operation is unavailable. Try again shortly."}});
+            return;
+        }
         grant_clicked = grant_feedback = clicked;
-        grant_request = GrantRequest{item, static_cast<int>(count), clicked};
+        grant_request = GrantRequest{&item, count, clicked};
         update_grant();
-        show_grant_receipt({false, {L"正在提交，等待库存核对…", L"Adding item, awaiting inventory verification…"}});
+        if (is_gesture_catalog_id(item.id))
+            show_grant_receipt({false, {L"正在核对动作解锁…", L"Unlocking gesture and checking progress…"}});
+        else
+            show_grant_receipt({false, {L"正在提交，等待库存核对…", L"Adding item, awaiting inventory verification…"}});
         when_app_idle([this] {
+            if (!grant_request) return;
             const auto request = *grant_request;
-            if (can_grant && start_app_task(AppWork::grant, [request](App& application) {
+            const bool ready = grant_available_for(*request.item);
+            if (ready && start_app_task(AppWork::grant, [request](App& application) {
                     item_timing::mark("grant.queue", request.clicked);
                     return application.grant(*request.item, request.quantity);
                 }))
                 return;
             grant_request.reset();
             update_grant();
-            const auto message = can_grant
+            const auto message = ready
                 ? LocalizedText{L"无法启动添加操作，请重试。", L"Unable to start adding the item. Try again."}
                 : LocalizedText{L"当前会话暂不可添加物品。", L"Items cannot be added in this session yet."};
             show_grant_receipt({false, message}, true);
+        });
+    }
+
+    void submit_collection_action(AppOperation operation, Phrase in_progress, Phrase failed) {
+        if (grant_busy() || close_after_work) return;
+        grant_from_collection = true;
+        receipt_item = nullptr;
+        if (!previous_status.writable) {
+            show_grant_receipt({false, {L"请先启用离线修改并载入角色。", L"Enable Offline Mods and load a character first."}});
+            return;
+        }
+        collection_grant_queued = true;
+        grant_clicked = grant_feedback = item_timing::now();
+        show_grant_receipt({false, {in_progress.zh, in_progress.en}});
+        update_grant();
+        when_app_idle([this, operation = std::move(operation), failed]() mutable {
+            if (!collection_grant_queued) return;
+            if (start_app_task(AppWork::collection_grant, std::move(operation))) return;
+            collection_grant_queued = false;
+            update_grant();
+            show_grant_receipt({false, {failed.zh, failed.en}}, true);
         });
     }
 
@@ -2136,6 +2855,38 @@ struct Window {
     }
 
     LRESULT notify(NMHDR& header) {
+        if (header.hwndFrom == inventory_list) {
+            if (header.code == LVN_ODFINDITEMW) return -1;
+            if (header.code == LVN_GETDISPINFOW) {
+                auto& info = reinterpret_cast<NMLVDISPINFOW&>(header).item;
+                const auto* item = inventory_row(info.iItem);
+                if (item && (info.mask & LVIF_TEXT) && info.pszText && info.cchTextMax > 0) {
+                    std::wstring value;
+                    switch (info.iSubItem) {
+                    case 0: value = inventory_name(*item); break;
+                    case 1: value = std::to_wstring(item->units); break;
+                    case 2: value = std::to_wstring(item->equipped); break;
+                    case 3: value = std::to_wstring(item->sellable); break;
+                    case 4: value = item->price >= 0 ? std::to_wstring(item->price) : L"—"; break;
+                    case 5:
+                        if (const auto* line = inventory_batch_line(item->id)) value = std::to_wstring(line->quantity);
+                        break;
+                    }
+                    lstrcpynW(info.pszText, value.c_str(), info.cchTextMax);
+                }
+            }
+            if (!inventory_updating && (header.code == LVN_ITEMCHANGED || header.code == LVN_ODSTATECHANGED)) {
+                const UINT old_state = header.code == LVN_ITEMCHANGED ? reinterpret_cast<NMLISTVIEW&>(header).uOldState
+                                                                    : reinterpret_cast<NMLVODSTATECHANGE&>(header).uOldState;
+                const UINT new_state = header.code == LVN_ITEMCHANGED ? reinterpret_cast<NMLISTVIEW&>(header).uNewState
+                                                                    : reinterpret_cast<NMLVODSTATECHANGE&>(header).uNewState;
+                if ((old_state ^ new_state) & LVIS_SELECTED) {
+                    set_input_value(inventory_quantity, 1, true);
+                    update_inventory_controls();
+                }
+            }
+            return 0;
+        }
         if (header.hwndFrom == collection_list) {
             if (header.code == LVN_ODFINDITEMW) return -1;
             if (header.code == LVN_GETDISPINFOW) {
@@ -2152,6 +2903,13 @@ struct Window {
                     }
                     lstrcpynW(info.pszText, label, info.cchTextMax);
                 }
+            }
+            if (!collection_updating && (header.code == LVN_ITEMCHANGED || header.code == LVN_ODSTATECHANGED)) {
+                const UINT old_state = header.code == LVN_ITEMCHANGED ? reinterpret_cast<NMLISTVIEW&>(header).uOldState
+                                                                    : reinterpret_cast<NMLVODSTATECHANGE&>(header).uOldState;
+                const UINT new_state = header.code == LVN_ITEMCHANGED ? reinterpret_cast<NMLISTVIEW&>(header).uNewState
+                                                                    : reinterpret_cast<NMLVODSTATECHANGE&>(header).uNewState;
+                if ((old_state ^ new_state) & LVIS_SELECTED) update_collection_grant();
             }
             return 0;
         }
@@ -2195,6 +2953,10 @@ struct Window {
             update_attribute_draft(static_cast<std::size_t>(id - attribute_value_id));
             return;
         }
+        if (id == inventory_quantity_id && code == EN_CHANGE) {
+            if (!inventory_updating) update_inventory_controls();
+            return;
+        }
         if (id == category_id && (code == CBN_DROPDOWN || code == CBN_CLOSEUP)) {
             category_open = code == CBN_DROPDOWN;
             if (category_open) cancel_item_scroll();
@@ -2231,6 +2993,12 @@ struct Window {
                 collection_progress.reset();
                 update_collection_view(true);
             }
+            if (page == Page::inventory) {
+                ++inventory_visit;
+                next_inventory_sample = 0;
+                show_inventory(std::nullopt);
+                update_inventory_controls();
+            }
             const bool first_open = page == Page::items && !items_opened;
             const auto open_start = first_open ? item_timing::now() : item_timing::Time{};
             if (first_open) {
@@ -2241,7 +3009,8 @@ struct Window {
             InvalidateRect(nav[static_cast<unsigned>(page)], nullptr, FALSE);
             layout();
             update_grant();
-            if ((page == Page::stats || page == Page::collections) && !app_work.valid() && !close_after_work)
+            if ((page == Page::stats || page == Page::collections || page == Page::inventory) &&
+                !app_work.valid() && !close_after_work)
                 start_app_task();
             if (first_open) item_timing::mark("catalog.first_open.apply", open_start);
         } else if (id >= collection_group_id && id < collection_group_id + static_cast<int>(collection_groups.size())) {
@@ -2253,7 +3022,23 @@ struct Window {
         } else if (id == collection_filter_id && page == Page::collections) {
             collection_missing_only = !collection_missing_only;
             SetWindowTextW(collection_filter, button_text(collection_filter_id));
-            update_collection_view(true);
+            update_collection_view();
+        } else if (id == collection_select_all_id) {
+            toggle_collection_selection();
+        } else if (id == collection_add_id) {
+            grant_selected_collection();
+        } else if (id == inventory_filter_id && page == Page::inventory) {
+            if (inventory_batch.empty()) inventory_sellable_only = !inventory_sellable_only;
+            else inventory_review_batch = !inventory_review_batch;
+            rebuild_inventory_rows(selected_inventory_id(), true);
+        } else if (id == inventory_select_all_id && page == Page::inventory) {
+            select_inventory_extras();
+        } else if (id == inventory_rare_id && page == Page::inventory) {
+            toggle_inventory_rare();
+        } else if (id == inventory_bulk_item_id && page == Page::inventory) {
+            toggle_inventory_batch_item();
+        } else if (id == inventory_sell_id && page == Page::inventory) {
+            sell_selected_inventory();
         } else if (id >= action_id && id < action_id + static_cast<int>(buttons.size())) {
             activate(static_cast<std::size_t>(id - action_id));
         } else if (id == grant_id) {
@@ -2353,7 +3138,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
     case WM_TIMER:
         if (wparam == status_timer &&
             (!window->moving_or_sizing || window->previous_status.armed || window->close_after_work ||
-             window->grant_request || !window->app_commands.empty()))
+             window->grant_busy() || !window->app_commands.empty()))
             window->status_tick();
         if (wparam == hotkey_timer && !window->moving_or_sizing) window->read_hotkeys();
         if (wparam == item_filter_timer && window->filter_pending && !window->moving_or_sizing)

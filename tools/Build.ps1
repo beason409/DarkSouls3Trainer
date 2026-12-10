@@ -92,7 +92,7 @@ try {
     $resourceArguments = @('rc', '/c', '65001', '/:auto-includes', 'gnu', '/i', $source, '/fo', $resource)
     if (!(Test-Path -LiteralPath (Join-Path $assets 'items.tsv') -PathType Leaf)) {
         $resourceArguments += @('/d', 'DS3_NO_ITEM_CATALOG')
-        Write-Warning 'Local assets/items.tsv is missing. The item catalog will be empty.'
+        Write-Warning 'Local assets/items.tsv is missing. The catalog will contain the built-in gestures only.'
     }
     Invoke-Zig ($resourceArguments + 'app.rc')
     $compilation = @('c++', '-target', 'x86_64-windows-gnu', '-std=c++20',
@@ -124,6 +124,35 @@ try {
                      (Join-Path $source 'hit_protection_stub.S'), '-o', $hitChecks)
         & $hitChecks
         if ($LASTEXITCODE -ne 0) { throw 'God Mode hit dispatch checks failed.' }
+        $speedChecks = Join-Path $build 'Ds3ActionSpeedChecks.exe'
+        Invoke-Zig @('c++', '-target', 'x86_64-windows-gnu', '-std=c++20', '-O2', '-g0', '-static', '-s',
+                     '-Wall', '-Wextra', '-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX',
+                     (Join-Path $PSScriptRoot 'ActionSpeedFixture.cpp'), (Join-Path $PSScriptRoot 'ActionSpeedFixture.S'),
+                     (Join-Path $source 'action_speed_stub.S'), '-o', $speedChecks)
+        & $speedChecks
+        if ($LASTEXITCODE -ne 0) { throw 'Action speed checks failed.' }
+        $searchChecks = Join-Path $build 'Ds3CatalogSearchChecks.exe'
+        Invoke-Zig @('c++', '-target', 'x86_64-windows-gnu', '-std=c++20', '-O2', '-g0', '-static', '-s',
+                     '-Wall', '-Wextra', '-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX', '-I', $source,
+                     (Join-Path $PSScriptRoot 'CatalogSearchFixture.cpp'), (Join-Path $source 'catalog_search.cpp'),
+                     '-luser32', '-o', $searchChecks)
+        & $searchChecks
+        if ($LASTEXITCODE -ne 0) { throw 'Catalog search checks failed.' }
+        $gestureChecks = Join-Path $build 'Ds3GestureUnlockChecks.exe'
+        Invoke-Zig @('c++', '-target', 'x86_64-windows-gnu', '-std=c++20', '-O2', '-g0', '-static', '-s',
+                     '-Wall', '-Wextra', '-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX',
+                     (Join-Path $PSScriptRoot 'GestureUnlockFixture.cpp'), (Join-Path $source 'gesture_unlock_stub.S'),
+                     '-o', $gestureChecks)
+        & $gestureChecks
+        if ($LASTEXITCODE -ne 0) { throw 'Gesture unlock checks failed.' }
+        $saleChecks = Join-Path $build 'Ds3InventorySaleChecks.exe'
+        Invoke-Zig @('c++', '-target', 'x86_64-windows-gnu', '-std=c++20', '-O2', '-g0', '-static', '-s',
+                     '-Wall', '-Wextra', '-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX', '-I', $source,
+                     (Join-Path $PSScriptRoot 'InventorySaleFixture.cpp'),
+                     (Join-Path $source 'inventory_sale.cpp'), (Join-Path $source 'inventory_sale_stub.S'),
+                     (Join-Path $source 'process.cpp'), '-lbcrypt', '-o', $saleChecks)
+        & $saleChecks
+        if ($LASTEXITCODE -ne 0) { throw 'Inventory sale checks failed.' }
     }
     if ($DebugBuild) {
         if (!(Test-Path -LiteralPath $symbols -PathType Leaf)) { throw 'Debug symbols were not generated.' }

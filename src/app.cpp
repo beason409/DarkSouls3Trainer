@@ -1,5 +1,7 @@
 #include "app.hpp"
+#include "action_speed.hpp"
 #include "drop_lots.hpp"
+#include "gesture_unlock.hpp"
 #include "hit_protection.hpp"
 #include "item_grant.hpp"
 #include "item_timing.hpp"
@@ -11,7 +13,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -21,6 +22,7 @@
 #include <shlobj.h>
 #include <span>
 #include <string_view>
+#include <variant>
 
 namespace ds3 {
 namespace {
@@ -73,11 +75,81 @@ int level_from_stats(const LevelStats& stats) {
     return std::accumulate(stats.begin(), stats.end() - 1, -89);
 }
 
+struct PendingGestureSync {
+    std::uint64_t character_generation;
+};
+
+struct PendingGestureBatch {
+    std::uint64_t character_generation;
+    GestureRecords before;
+    std::vector<std::uint32_t> ids;
+    std::size_t confirmed_unlocked{};
+};
+
+constexpr Phrase gesture_sync_confirmed{
+    L"动作记录已同步。请在 Steam 核对成就状态。",
+    L"Gesture records synced. Check the achievement in Steam."};
+constexpr Phrase gesture_flags_unconfirmed{
+    L"动作已解锁，成就记录尚待确认。集齐后可同步。",
+    L"Gesture unlocked. Sync the achievement records after collecting all gestures."};
+constexpr Phrase gesture_operation_busy{
+    L"另一项动作操作正在进行，请等待完成。",
+    L"Another gesture operation is in progress. Wait for it to finish."};
+
 struct PendingGrant {
     Character actor;
-    InventoryCount before;
+    std::variant<InventoryCount, std::uint32_t, PendingGestureSync, PendingGestureBatch> before;
     int requested{};
     ULONGLONG check_until{};
+};
+
+struct CollectionBatchEntry {
+    CollectionGrant target;
+    const Item* item;
+};
+
+struct PendingCollectionBatch {
+    Character actor;
+    std::vector<CollectionBatchEntry> entries;
+    std::size_t next{}, added{}, skipped{};
+    LocalizedText stop_reason;
+};
+
+Result gesture_batch_receipt(std::size_t requested, std::size_t unlocked, std::size_t already,
+                             std::optional<bool> flags_confirmed) {
+    if (unlocked > requested || already > requested - unlocked)
+        return {false, {L"动作批量结果异常，请核对当前角色的动作记录。",
+                        L"The gesture batch returned inconsistent counts. Check the character's gesture records."}};
+    const auto count = std::to_wstring(unlocked);
+    const auto total = std::to_wstring(requested);
+    LocalizedText message{L"已解锁 " + count + L" / " + total, L"Unlocked " + count + L" / " + total};
+    if (already) {
+        const auto known = std::to_wstring(already);
+        message.zh += L" · 已学会 " + known;
+        message.en += L" · Already known " + known;
+    }
+    const auto unconfirmed = requested - unlocked - already;
+    if (unconfirmed) {
+        const auto missing = std::to_wstring(unconfirmed);
+        message.zh += L" · 未确认 " + missing;
+        message.en += L" · Unconfirmed " + missing;
+    }
+    if (unlocked && flags_confirmed != true) {
+        message.zh += L"。集齐后可同步成就记录";
+        message.en += L". Sync achievement records once all gestures are learned";
+    }
+    message.zh += L"。";
+    message.en += L".";
+    return {unconfirmed == 0, std::move(message)};
+}
+
+struct PendingSale {
+    Character actor;
+    SaleRequest request;
+    std::vector<SaleCopy> plan;
+    int wallet_before{};
+    std::optional<unsigned> sold;
+    ULONGLONG verify_until{};
 };
 
 bool usable_position(const Position& position) {
@@ -128,6 +200,15 @@ std::vector<Item> load_items(HINSTANCE instance) {
         if (parsed.ec == std::errc{} && parsed.ptr == last)
             items.push_back({id, utf16(cells[1]), utf16(cells[2]), utf16(cells[3])});
     }
+    return items;
+}
+
+std::vector<Item> load_catalog(HINSTANCE instance) {
+    auto items = load_items(instance);
+    const auto gestures = collections[collection_index(Collection::gestures)].entries;
+    items.reserve(items.size() + gestures.size());
+    for (const auto& entry : gestures)
+        items.push_back({gesture_catalog_id(entry.id), L"Gesture", entry.name.en, entry.name.zh});
     return items;
 }
 
@@ -186,13 +267,30 @@ Result backup_saves() {
 
 }
 
+std::optional<std::uint32_t> collection_grant_id(Collection group, std::size_t entry) {
+    const auto index = collection_index(group);
+    if (index >= collections.size() || entry >= collections[index].entries.size()) return {};
+    const auto id = collections[index].entries[entry].id;
+    if (group == Collection::gestures) return gesture_catalog_id(id);
+    if (group == Collection::infusions) {
+        constexpr std::array<std::uint32_t, 15> gems{
+            0x4000044c, 0x40000456, 0x40000460, 0x4000046a, 0x40000474,
+            0x4000047e, 0x40000488, 0x40000492, 0x4000049c, 0x400004a6,
+            0x400004b0, 0x400004ba, 0x400004c4, 0x400004ce, 0x400004d8,
+        };
+        if (!id || id > gems.size()) return {};
+        return gems[id - 1];
+    }
+    return id;
+}
+
 struct App::State {
-    explicit State(HINSTANCE instance) : catalog(load_items(instance)) {}
+    explicit State(HINSTANCE instance) : catalog(load_catalog(instance)) {}
 
     Process process;
     Status status;
     std::vector<Item> catalog;
-    bool supported{}, backed_up{}, immunity_verified{}, immunity_uncertain{}, hit_protection_verified{};
+    bool supported{}, backed_up{}, immunity_verified{}, immunity_uncertain{}, hit_protection_verified{}, speed_verified{};
     bool writer_authorized{};
     LocalizedText soul_backup_failure;
     ULONGLONG next_scan{};
@@ -205,15 +303,22 @@ struct App::State {
     OverrideJournal journal;
     StatusImmunity immunity;
     HitProtection hit_protection;
+    ActionSpeed action_speed;
     bool immunity_applied{};
     std::uintptr_t active_drop_table{};
     std::uintptr_t active_terrain_table{};
     std::optional<Position> saved, undo;
     std::optional<PendingGrant> pending_grant;
-    bool grant_available{};
+    std::optional<PendingCollectionBatch> collection_batch;
+    bool grant_available{}, gesture_available{};
     ULONGLONG next_grant_check{};
     ULONGLONG next_receipt{};
     std::optional<Result> grant_receipt;
+    SalePrices sale_prices;
+    bool sale_verified{};
+    std::optional<PendingSale> pending_sale;
+    ULONGLONG next_sale_check{};
+    std::optional<Result> sale_receipt;
 
     std::uintptr_t at(std::uintptr_t offset) const { return process.base() + offset; }
     void set_status_message(Phrase message) {
@@ -224,13 +329,22 @@ struct App::State {
     std::optional<std::uint8_t> launch_mode() const;
     std::optional<std::uint8_t> online_flag() const;
     bool offline() const { return launch_mode() == 1 && online_flag() == 0; }
+    std::optional<std::uint32_t> loading_flags() const { return process.read<std::uint32_t>(at(profile::loading_flags)); }
+    bool can_write_now() const { return offline() && loading_flags() == 0; }
     bool same_loaded_actor(const Character& current) const;
     bool same_ready_actor(const Character& current) const;
     Ownership ownership(const WriteOwner& owner) const;
     bool patch_matches(profile::Patch patch, std::uint64_t expected) const;
     bool patches_match() const;
     bool grant_ready() const;
+    bool grant_busy() const { return pending_grant.has_value() || collection_batch.has_value(); }
+    Result grant_one(const Item& item, int quantity, const Character& current, const CollectionGrant* collection = nullptr);
+    void advance_collection_batch(const Character& current);
+    void accept_grant_result(Result result);
+    void stop_collection_batch(Phrase reason);
+    void finish_collection_batch();
     std::optional<Result> resolve_grant();
+    std::optional<Result> resolve_sale();
     bool sync_immunity(const Character& current, bool enabled);
     bool apply(Action action, const Character& current, double value);
     bool apply_drop_rate();
@@ -281,12 +395,12 @@ Character App::State::character() const {
 }
 
 bool App::State::same_loaded_actor(const Character& current) const {
-    if (!current.valid() || !offline() || character() != current) return false;
-    return process.read<int>(current.stats + 0xd8).value_or(0) > 0;
+    return current.valid() && character() == current &&
+           process.read<int>(current.stats + 0xd8).value_or(0) > 0 && can_write_now();
 }
 
 bool App::State::same_ready_actor(const Character& current) const {
-    return status.armed && same_loaded_actor(current);
+    return status.armed && observed == current && same_loaded_actor(current);
 }
 
 Ownership App::State::ownership(const WriteOwner& owner) const {
@@ -300,8 +414,7 @@ Ownership App::State::ownership(const WriteOwner& owner) const {
     if (!current.player || !current.attributes) return Ownership::unknown;
     if (current.player != owner.player || current.attributes != owner.attributes) return Ownership::detached;
     const auto now = owner.kind == OwnerKind::player ? current.player :
-                     owner.kind == OwnerKind::attributes ? current.attributes :
-                     owner.kind == OwnerKind::behavior ? current.behavior : current.stats;
+                     owner.kind == OwnerKind::attributes ? current.attributes : current.stats;
     if (!now) return Ownership::unknown;
     return now == owner.object ? Ownership::current : Ownership::detached;
 }
@@ -343,7 +456,7 @@ bool App::State::sync_immunity(const Character& current, bool enabled) {
         immunity_uncertain = false;
         return true;
     }
-    if (!offline()) return false;
+    if (!can_write_now()) return false;
     const bool ok = enabled ? same_ready_actor(current) && immunity.set(process, current.player, all_status_immunities)
                             : immunity.clear(process);
     immunity_uncertain = !ok && immunity.owned();
@@ -352,21 +465,97 @@ bool App::State::sync_immunity(const Character& current, bool enabled) {
 }
 
 std::optional<Result> App::State::resolve_grant() {
-    if (!pending_grant || grant_in_flight(status.pid) || !offline()) return {};
+    if (!pending_grant || !offline()) return {};
+    auto* gesture_batch = std::get_if<PendingGestureBatch>(&pending_grant->before);
+    const bool in_flight = inventory_operation_in_flight(status.pid);
+    if (in_flight && !gesture_batch) return {};
+    if (collection_batch && collection_batch->entries.front().target.character_generation != character_generation) {
+        pending_grant.reset();
+        return Result{false, {L"角色已重新载入，最后一项暂无法确认。",
+                              L"The character reloaded. The last entry could not be confirmed."}};
+    }
     const auto current = character();
     if (!current.valid()) return {};
     const bool first_snapshot = !pending_grant->check_until;
-    if (first_snapshot) pending_grant->check_until = GetTickCount64() + 1200;
-    const PendingGrant pending = *pending_grant;
-    if (current != pending.actor) {
+    if (first_snapshot && !in_flight) pending_grant->check_until = GetTickCount64() + 1200;
+    if (current != pending_grant->actor) {
+        if (in_flight) return {};
         pending_grant.reset();
         return Result{false, LocalizedText{
-            L"角色已切换。上次发放请在原角色的背包及库存箱核对。",
-            L"The active character changed. Check the previous character's inventory and storage box for the last grant."}};
+            L"角色已切换，请回到原角色核对上次操作。",
+            L"The active character changed. Check the last operation on the original character."}};
     }
+    if (gesture_batch) {
+        if (gesture_batch->character_generation != character_generation) {
+            if (in_flight) return {};
+            pending_grant.reset();
+            return Result{false, {L"角色已重新载入，请核对动作批量结果。",
+                                  L"The character reloaded. Check the gesture batch results."}};
+        }
+        const auto records = read_gesture_records(process, current.attributes);
+        if (!same_loaded_actor(current)) return {};
+        const bool deadline_reached = !in_flight && GetTickCount64() >= pending_grant->check_until;
+        if (!records || records->data != gesture_batch->before.data) {
+            if (!deadline_reached) return {};
+            pending_grant.reset();
+            return Result{false, {L"动作记录暂不可读，请在游戏内核对批量结果。",
+                                  L"Gesture records could not be read. Check the batch results in-game."}};
+        }
+        std::size_t unlocked = 0, already = 0;
+        std::array<std::uint32_t, gesture_count> learned{};
+        for (const auto id : gesture_batch->ids) {
+            if (records->unlocked(id) != true) continue;
+            if (gesture_batch->before.unlocked(id) == true) ++already;
+            else learned[unlocked++] = id;
+        }
+        gesture_batch->confirmed_unlocked = unlocked;
+        const auto requested = gesture_batch->ids.size();
+        if (in_flight || (unlocked + already < requested && !deadline_reached)) return {};
+        const auto synchronized = unlocked
+            ? read_gesture_reward_flags(process, {status.pid, current.player, current.attributes},
+                                        std::span<const std::uint32_t>{learned.data(), unlocked})
+            : std::optional<bool>{true};
+        if (!same_loaded_actor(current)) return {};
+        pending_grant.reset();
+        return gesture_batch_receipt(requested, unlocked, already, synchronized);
+    }
+    const PendingGrant pending = *pending_grant;
+    if (const auto* sync = std::get_if<PendingGestureSync>(&pending.before)) {
+        if (sync->character_generation != character_generation) {
+            pending_grant.reset();
+            return Result{false, {L"角色已重新载入，请核对动作记录后再同步。",
+                                  L"The character reloaded. Review the gesture records before syncing again."}};
+        }
+        const auto confirmed = read_gesture_flag_sync(process, {status.pid, current.player, current.attributes});
+        if (!same_loaded_actor(current)) return {};
+        if (confirmed != true && GetTickCount64() < pending.check_until) return {};
+        pending_grant.reset();
+        return confirmed == true
+            ? Result{true, {gesture_sync_confirmed.zh, gesture_sync_confirmed.en}}
+            : Result{false, {L"尚未确认动作记录同步，请核对后重试。",
+                             L"Could not confirm the gesture sync. Check the records and try again."}};
+    }
+    if (const auto* id = std::get_if<std::uint32_t>(&pending.before)) {
+        const auto unlocked = read_unlocked_gesture(process, current.attributes, *id);
+        if (!same_loaded_actor(current)) return {};
+        if (unlocked != true && GetTickCount64() < pending.check_until) return {};
+        const auto flags_confirmed = unlocked == true
+            ? read_gesture_reward_flags(process, {status.pid, current.player, current.attributes},
+                                        std::span<const std::uint32_t>{id, 1})
+            : std::nullopt;
+        if (!same_loaded_actor(current)) return {};
+        pending_grant.reset();
+        if (unlocked != true)
+            return Result{false, {L"未确认动作解锁，请先在游戏内核对动作列表。",
+                                  L"Could not confirm the unlock. Check the in-game gesture list."}};
+        const auto receipt = flags_confirmed == true ? Phrase{L"已解锁肢体动作。", L"Gesture unlocked."}
+                                                     : gesture_flags_unconfirmed;
+        return Result{true, {receipt.zh, receipt.en}};
+    }
+    const auto& before = std::get<InventoryCount>(pending.before);
     const auto after = [&] {
         const item_timing::Scope timing(first_snapshot ? "grant.snapshot.after.first" : "grant.snapshot.after.retry");
-        return read_inventory_count(process, current.attributes, pending.before.item_id);
+        return read_inventory_count(process, current.attributes, before.item_id);
     }();
     if (!offline() || character() != current) return {};
     const bool deadline_reached = GetTickCount64() >= pending.check_until;
@@ -377,17 +566,17 @@ std::optional<Result> App::State::resolve_grant() {
             L"库存暂不可读，未确认本次发放。请先在游戏内核对。",
             L"The inventory could not be read. Check in-game to confirm the grant."}};
     }
-    if (!same_inventory_context(pending.before, *after)) {
+    if (!same_inventory_context(before, *after)) {
         pending_grant.reset();
         return Result{false, LocalizedText{
             L"库存对象已更换，无法确认上次发放。请核对背包与库存箱。",
             L"The inventory changed and the last grant could not be confirmed. Check your inventory and storage box."}};
     }
-    const auto delta = verify_inventory_delta(pending.before, *after, pending.requested);
+    const auto delta = verify_inventory_delta(before, *after, pending.requested);
     if (!delta && !deadline_reached) return {};
     pending_grant.reset();
     if (!delta) {
-        if (after->carried == pending.before.carried && after->stored == pending.before.stored)
+        if (after->carried == before.carried && after->stored == before.stored)
             return Result{false, LocalizedText{L"随身背包和库存箱均未读到新增。", L"No increase was detected in your inventory or storage box."}};
         return Result{false, LocalizedText{
             L"库存变动与请求不符。请在游戏内核对。",
@@ -402,9 +591,115 @@ std::optional<Result> App::State::resolve_grant() {
                   static_cast<double>(added)};
 }
 
+void App::State::finish_collection_batch() {
+    if (!collection_batch || pending_grant) return;
+    const auto& batch = *collection_batch;
+    const auto confirmed = std::to_wstring(batch.added);
+    const auto total = std::to_wstring(batch.entries.size());
+    LocalizedText summary{L"已确认 " + confirmed + L" / " + total, L"Confirmed " + confirmed + L" / " + total};
+    if (batch.skipped) {
+        const auto skipped = std::to_wstring(batch.skipped);
+        summary.zh += L" · 已收集 " + skipped;
+        summary.en += L" · Already collected " + skipped;
+    }
+    if (const auto unresolved = batch.next - batch.added - batch.skipped) {
+        const auto count = std::to_wstring(unresolved);
+        summary.zh += L" · 未确认 " + count;
+        summary.en += L" · Unconfirmed " + count;
+    }
+    if (const auto remaining = batch.entries.size() - batch.next) {
+        const auto count = std::to_wstring(remaining);
+        summary.zh += L" · 未处理 " + count;
+        summary.en += L" · Unprocessed " + count;
+    }
+    if (!batch.stop_reason.empty()) {
+        summary.zh += L"。" + batch.stop_reason.zh;
+        summary.en += L". " + batch.stop_reason.en;
+    }
+    grant_receipt = Result{batch.stop_reason.empty(), std::move(summary)};
+    collection_batch.reset();
+}
+
+void App::State::accept_grant_result(Result result) {
+    if (!collection_batch) {
+        grant_receipt = std::move(result);
+        return;
+    }
+    auto& batch = *collection_batch;
+    if (!result.ok) batch.stop_reason = std::move(result.message);
+    else if (result.amount == 0) ++batch.skipped;
+    else ++batch.added;
+    if (!batch.stop_reason.empty() || batch.next == batch.entries.size()) finish_collection_batch();
+}
+
+void App::State::stop_collection_batch(Phrase reason) {
+    if (!collection_batch) return;
+    if (collection_batch->stop_reason.empty()) collection_batch->stop_reason = {reason.zh, reason.en};
+    finish_collection_batch();
+}
+
+void App::State::advance_collection_batch(const Character& current) {
+    if (!collection_batch || pending_grant) return;
+    auto& batch = *collection_batch;
+    if (!batch.stop_reason.empty() || batch.next == batch.entries.size()) {
+        finish_collection_batch();
+        return;
+    }
+    const auto& entry = batch.entries[batch.next];
+    if (current != batch.actor || entry.target.character_generation != character_generation || !same_ready_actor(current)) {
+        stop_collection_batch({L"角色或会话已切换。", L"The character or session changed."});
+        return;
+    }
+    ++batch.next;
+    try {
+        auto result = grant_one(*entry.item, 1, current, &entry.target);
+        if (!pending_grant) accept_grant_result(std::move(result));
+        else next_receipt = 0;
+    } catch (...) {
+        stop_collection_batch({L"当前条目未能确认，请核对游戏进度。", L"The current entry could not be verified. Check your progress in-game."});
+    }
+}
+
+std::optional<Result> App::State::resolve_sale() {
+    if (!pending_sale || inventory_operation_in_flight(status.pid)) return {};
+    const auto now = GetTickCount64();
+    auto& sale = *pending_sale;
+    if (!sale.verify_until) sale.verify_until = now + 1200;
+    const auto fail = [&](LocalizedText message) -> std::optional<Result> {
+        pending_sale.reset();
+        return Result{false, std::move(message)};
+    };
+    const auto current = character();
+    if (current.valid() && current != sale.actor)
+        return fail({L"角色已切换，请回到原角色核对本次出售。", L"The character changed. Check the sale on the original character."});
+    const auto after = same_loaded_actor(sale.actor) ? read_carried_inventory(process, current.attributes) : std::nullopt;
+    if (after && same_loaded_actor(sale.actor)) {
+        const auto verified = verify_sold_copies(*after, sale.request.lines, sale.plan);
+        if (verified && !verified->quantity && sale.sold == 0)
+            return fail({L"游戏未完成出售，所选装备仍在背包中。", L"The sale did not complete. The equipment is still in your inventory."});
+        if (verified && verified->quantity && (!sale.sold || *sale.sold == verified->quantity)) {
+            const auto count = std::to_wstring(verified->quantity);
+            if (after->souls >= static_cast<std::int64_t>(sale.wallet_before) + verified->souls) {
+                const auto units = verified->quantity == sale.plan.size() ? count
+                    : count + L"/" + std::to_wstring(sale.plan.size());
+                const auto total = std::to_wstring(verified->souls);
+                pending_sale.reset();
+                return Result{true, {L"已出售 " + units + L" 件，获得 " + total + L" 魂。",
+                                      L"Sold " + units + L" item(s) for " + total + L" souls."}};
+            }
+            if (now >= sale.verify_until)
+                return fail({L"已核对售出 " + count + L" 件，请在游戏内核对魂数。",
+                             L"Verified " + count + L" item(s) sold. Check your soul balance in-game."});
+        }
+    }
+    if (now < sale.verify_until) return {};
+    return fail({L"未能确认本次交易，请先在游戏内核对背包和魂数。",
+                 L"The sale could not be confirmed. Check inventory and souls in-game before trying again."});
+}
+
 bool App::State::change(Action action, WriteField field, std::uint64_t value,
                         std::optional<std::uint64_t> expected) {
-    return offline() && ownership(field.owner) == Ownership::current &&
+    return ownership(field.owner) == Ownership::current && can_write_now() &&
            journal.acquire(process, action, field, value, expected);
 }
 
@@ -415,9 +710,10 @@ bool App::State::patch(Action action, profile::Patch patch_data) {
 
 bool App::State::undo_changes(Action action) {
     if (!journal.contains(action)) return true;
-    if (!process.writer() || !offline()) return false;
+    if (!process.writer() || !can_write_now()) return false;
     return journal.release(process, action, [&](const WriteOwner& owner) {
-        return offline() ? ownership(owner) : Ownership::unknown;
+        const auto state = ownership(owner);
+        return can_write_now() ? state : Ownership::unknown;
     });
 }
 
@@ -433,16 +729,18 @@ bool App::State::recover_inactive() {
     }
     const bool hit_pending = !god_mode_active && hit_protection.owned();
     const bool immunity_pending = immunity_uncertain || status_active != immunity_applied || (!status_active && immunity.owned());
-    if (!hit_pending && !immunity_pending) {
+    const bool speed_pending = !active[index(Action::speed)] && action_speed.owned();
+    if (!hit_pending && !immunity_pending && !speed_pending) {
         if (journal.empty()) return true;
         bool journal_pending = false;
         for (std::size_t i = 0; i < action_count && !journal_pending; ++i)
             journal_pending = !active[i] && journal.contains(static_cast<Action>(i));
         if (!journal_pending) return true;
     }
-    if (!process.alive() || !offline()) return false;
+    if (!process.alive() || !can_write_now()) return false;
     if (!process.writer() && !process.allow_writes()) return false;
-    bool recovered = !hit_pending || hit_protection.clear();
+    bool recovered = !hit_pending || (can_write_now() && hit_protection.clear());
+    if (speed_pending && !action_speed.clear()) recovered = false;
     if (immunity_pending && !sync_immunity(character(), status_active)) {
         status_active = false;
         recovered = false;
@@ -457,6 +755,9 @@ bool App::State::recover_inactive() {
 
 bool App::State::relock() {
     status.armed = false;
+    if (status.pid) maintain_gesture_dispatch(status.pid, true);
+    stop_collection_batch({L"修改已关闭。", L"Mods were disabled."});
+    action_speed.disarm();
     requests.fill(std::nullopt);
     active.fill(false);
     next_attempt.fill(0);
@@ -467,15 +768,20 @@ bool App::State::relock() {
     process.lock();
     writer_authorized = false;
     grant_available = false;
+    gesture_available = false;
     soul_backup_failure.clear();
     return restored;
 }
 
 void App::State::suspend_session() {
+    if (status.pid) maintain_gesture_dispatch(status.pid, true);
+    stop_collection_batch({L"游戏正在切换会话。", L"The game session changed."});
+    action_speed.disarm();
     process.lock();
     writer_authorized = false;
     status.writable = false;
     grant_available = false;
+    gesture_available = false;
     active.fill(false);
     observed.reset();
     saved.reset();
@@ -574,16 +880,9 @@ bool App::State::apply(Action action, const Character& current, double value) {
         case Action::terrain_immunity: return apply_terrain_immunity(current);
         case Action::god_mode: return apply_god_mode(current);
         case Action::souls_keep: return patch(action, profile::souls_keep);
-        case Action::speed: {
-            if (!current.behavior || process.read<std::uint64_t>(at(profile::animation_rate_read)) != profile::animation_rate_instruction)
-                return false;
-            const auto address = current.behavior + profile::animation_rate_offset;
-            const auto baseline = process.read<float>(address);
-            if (!baseline || !std::isfinite(*baseline) || *baseline <= 0 || *baseline > 100) return false;
-            const WriteOwner owner{OwnerKind::behavior, current.behavior, current.player, current.attributes};
-            return change(action, {address, owner, UINT32_MAX, 4}, std::bit_cast<std::uint32_t>(static_cast<float>(value)),
-                          std::bit_cast<std::uint32_t>(*baseline));
-        }
+        case Action::speed:
+            return speed_verified && action_speed.install(process, current.player, current.behavior, current.physics,
+                                                          static_cast<float>(value));
         default: return tick(action, current);
     }
 }
@@ -812,14 +1111,26 @@ void App::poll() {
             s.journal.clear();
             s.immunity.abandon_exited();
             s.hit_protection.abandon_exited();
+            s.action_speed.abandon_exited();
             s.immunity_applied = false;
             s.immunity_uncertain = false;
             if (s.pending_grant) {
+                const bool gesture_update = std::holds_alternative<PendingGestureSync>(s.pending_grant->before) ||
+                                            std::holds_alternative<PendingGestureBatch>(s.pending_grant->before);
                 s.pending_grant.reset();
-                s.grant_receipt = Result{false, LocalizedText{
+                s.accept_grant_result({false, gesture_update ? LocalizedText{
+                    L"游戏已退出。重新载入后请核对动作记录。",
+                    L"The game closed. Check your gesture records after reloading."} : LocalizedText{
                     L"游戏已退出，未确认本次发放。请重新载入后核对。",
-                    L"The game closed before the grant could be confirmed. Reload your character and check in-game."}};
+                    L"The game closed before the grant could be confirmed. Reload your character and check in-game."}});
             }
+            if (s.pending_sale) {
+                s.pending_sale.reset();
+                s.sale_receipt = Result{false, {L"游戏已退出，请重新载入后核对本次出售。",
+                                                L"The game closed. Check the sale after reloading."}};
+            }
+            s.sale_prices = {};
+            s.next_sale_check = 0;
             s.soul_backup_failure.clear();
             s.next_attempt.fill(0);
             s.next_recovery = s.next_receipt = s.next_grant_check = 0;
@@ -833,7 +1144,7 @@ void App::poll() {
         s.status = {false, false, 0, armed
             ? LocalizedText{L"修改模式已启用，等待游戏启动。", L"Offline mods are enabled. Waiting for the game to start."}
             : LocalizedText{L"等待 DARK SOULS III 运行", L"Waiting for DARK SOULS III"}, armed};
-        s.supported = s.backed_up = s.immunity_verified = s.hit_protection_verified = false;
+        s.supported = s.backed_up = s.immunity_verified = s.hit_protection_verified = s.speed_verified = s.sale_verified = false;
         const auto pid = Process::find();
         if (!pid) return;
         s.status = {true, false, pid, LocalizedText{
@@ -846,6 +1157,8 @@ void App::poll() {
         s.supported = verify_image(s.process.path()) && s.patches_match();
         s.immunity_verified = s.supported && StatusImmunity::verify(s.process);
         s.hit_protection_verified = s.supported && HitProtection::verify(s.process);
+        s.speed_verified = s.supported && ActionSpeed::verify(s.process);
+        s.sale_verified = s.supported && verify_inventory_sale(s.process);
     }
 
     if (!s.supported) {
@@ -873,13 +1186,20 @@ void App::poll() {
         s.status.message = LocalizedText{L"游戏会话加载中，等待确认离线状态。", L"The game session is loading. Waiting to verify offline mode."};
         return;
     }
+    if (s.loading_flags() != 0) {
+        s.suspend_session();
+        s.set_status_message({L"游戏正在载入，已暂停写入。", L"Game loading. Writes are paused."});
+        return;
+    }
 
+    maintain_gesture_dispatch(s.status.pid, !s.status.armed);
     const Character current = s.character();
     const bool living = current.valid() && s.process.read<int>(current.stats + 0xd8).value_or(0) > 0;
     const bool ready = living && s.observed == current;
     if (living && !ready) ++s.character_generation;
     s.observed = living ? std::make_optional(current) : std::nullopt;
     if (!ready) {
+        s.stop_collection_batch({L"角色离开或重新载入。", L"The character left or reloaded."});
         s.active.fill(false);
         s.saved.reset();
         s.undo.reset();
@@ -909,12 +1229,17 @@ void App::poll() {
     }
     if (s.pending_grant && now >= s.next_receipt) {
         s.next_receipt = now + 250;
-        if (auto result = s.resolve_grant()) s.grant_receipt = std::move(result);
+        if (auto result = s.resolve_grant()) s.accept_grant_result(std::move(*result));
+    }
+    if (s.pending_sale && now >= s.next_sale_check) {
+        s.next_sale_check = now + 250;
+        if (auto result = s.resolve_sale()) s.sale_receipt = std::move(result);
     }
     if (!s.status.armed) {
         s.set_status_message({L"Steam 1.15.2 · 离线角色已就绪。", L"Steam 1.15.2 · Offline character ready."});
         return;
     }
+    if (!s.can_write_now()) return;
     if (!s.writer_authorized || !s.process.writer()) {
         if (!s.patches_match()) {
             s.process.lock();
@@ -934,17 +1259,28 @@ void App::poll() {
     }
 
     s.status.writable = true;
-    if (s.pending_grant)
-        s.set_status_message({L"等待上次发放结束并回读库存。", L"Waiting for the previous grant to finish and the inventory to be verified."});
+    if (s.pending_sale)
+        s.set_status_message({L"等待游戏确认出售和魂数。", L"Waiting for the game to confirm the sale and soul balance."});
+    else if (s.pending_grant && std::holds_alternative<PendingGestureSync>(s.pending_grant->before))
+        s.set_status_message({L"等待游戏确认动作记录同步。", L"Waiting for the game to confirm the gesture sync."});
+    else if (s.pending_grant && std::holds_alternative<PendingGestureBatch>(s.pending_grant->before))
+        s.set_status_message({L"游戏正在逐项解锁动作。", L"The game is unlocking gestures one at a time."});
+    else if (s.pending_grant)
+        s.set_status_message(std::holds_alternative<std::uint32_t>(s.pending_grant->before)
+            ? Phrase{L"等待游戏确认动作解锁。", L"Waiting for the game to confirm the gesture unlock."}
+            : Phrase{L"等待上次发放结束并回读库存。", L"Waiting for the previous grant to finish and the inventory to be verified."});
     else
         s.set_status_message({L"Steam 1.15.2 · 离线修改已启用。", L"Steam 1.15.2 · Offline mods active."});
     if (!s.catalog.empty() && (!was_writable || now >= s.next_grant_check)) {
         s.grant_available = s.grant_ready();
+        s.gesture_available = verify_gesture_reward(s.process) &&
+                              read_unlocked_gesture(s.process, current.attributes, 1).has_value();
         s.next_grant_check = now + 500;
     }
     for (std::size_t i = 0; i < action_count; ++i) {
         if (!s.requests[i] || now < s.next_attempt[i]) continue;
         const auto action = static_cast<Action>(i);
+        if (action == Action::souls_unlimited && s.pending_sale) continue;
         if (action == Action::souls_unlimited && !s.backed_up) {
             const auto backup = s.save_once();
             if (!backup.ok) {
@@ -969,6 +1305,7 @@ void App::poll() {
     if (!s.pending_grant && s.requests[index(Action::souls_unlimited)] && !s.backed_up &&
         !s.soul_backup_failure.empty())
         s.status.message = s.soul_backup_failure;
+    s.advance_collection_batch(current);
 }
 
 const Status& App::status() const { return state_->status; }
@@ -981,8 +1318,10 @@ bool App::available(Action action) const {
     if (index(action) >= action_count || action == Action::edit_attributes) return false;
     if (requested(action)) return true;
     if (action == Action::god_mode) return !s.status.writable || (s.hit_protection_verified && s.immunity_verified);
+    if (action == Action::speed) return !s.status.writable || s.speed_verified;
     if (continuous_action(action)) return !s.status.writable || action != Action::status_immunity || s.immunity_verified;
     if (!s.status.writable) return false;
+    if (action == Action::souls_add && s.pending_sale) return false;
     if (action == Action::position_warp) return s.saved.has_value();
     if (action == Action::position_undo) return s.undo.has_value();
     return true;
@@ -1020,6 +1359,7 @@ Result App::invoke(Action action, double value) {
             return {true, {L"已关闭单独开关。无敌模式仍提供这项保护。",
                            L"Standalone switch off. God Mode still provides this protection."}};
         s.active[i] = false;
+        if (action == Action::speed) s.action_speed.disarm();
         if (action == Action::souls_unlimited) s.soul_backup_failure.clear();
         if (!s.undo_changes(action) || !s.recover_inactive())
             return {false, LocalizedText{
@@ -1081,7 +1421,21 @@ std::optional<CollectionProgress> App::read_collections() const {
     auto progress = read_collection_progress(s.process, current.attributes);
     if (s.character() != current || s.process.read<int>(current.stats + 0xd8).value_or(0) <= 0)
         return std::nullopt;
+    if (progress && s.observed == current) progress->character_generation = s.character_generation;
     return progress;
+}
+
+std::optional<InventoryView> App::read_inventory() {
+    auto& s = *state_;
+    if (!s.supported || !s.process.alive()) return std::nullopt;
+    const auto current = s.character();
+    if (!current.valid() || s.process.read<int>(current.stats + 0xd8).value_or(0) <= 0) return std::nullopt;
+    const auto inventory = read_carried_inventory(s.process, current.attributes);
+    if (!inventory) return std::nullopt;
+    s.sale_prices.refresh(s.process);
+    auto rows = group_inventory(*inventory, s.sale_prices);
+    if (s.character() != current || s.process.read<int>(current.stats + 0xd8).value_or(0) <= 0) return std::nullopt;
+    return InventoryView{{s.status.pid, current.player, current.attributes}, std::move(rows)};
 }
 
 Result App::edit_attributes(const AttributeChanges& changes) {
@@ -1098,10 +1452,14 @@ Result App::edit_attributes(const AttributeChanges& changes) {
 }
 
 Result App::prepare_close() {
-    if (state_->pending_grant && grant_in_flight(state_->status.pid))
-        return {false, LocalizedText{
-            L"上一项物品发放仍在执行，完成后再关闭。",
-            L"The last item grant is still running. Wait for it to finish before closing."}};
+    const auto pid = state_->status.pid;
+    const bool gesture_idle = !pid || maintain_gesture_dispatch(pid, true);
+    const bool in_flight = pid && inventory_operation_in_flight(pid);
+    if (state_->pending_sale && in_flight)
+        return {false, {L"本次出售仍在执行，完成后再关闭。", L"The sale is still running. Wait for it to finish before closing."}};
+    if (in_flight || !gesture_idle)
+        return {false, {L"上一项添加或同步仍在执行，完成后再关闭。",
+                        L"The last addition or sync is still running. Wait for it to finish before closing."}};
     if (state_->relock()) return {true, {}};
     return {false, LocalizedText{
         L"仍有原值等待恢复。请载入离线角色，或退出游戏后再关闭修改器。",
@@ -1110,11 +1468,16 @@ Result App::prepare_close() {
 
 bool App::can_grant() const {
     const auto& s = *state_;
-    return s.status.writable && !s.pending_grant && s.grant_available;
+    return s.status.writable && !s.grant_busy() && !s.pending_sale && s.grant_available;
+}
+
+bool App::can_grant_gesture() const {
+    const auto& s = *state_;
+    return s.status.writable && !s.grant_busy() && !s.pending_sale && s.gesture_available;
 }
 
 bool App::grant_pending() const {
-    return state_->pending_grant.has_value();
+    return state_->grant_busy();
 }
 
 std::optional<Result> App::take_grant_receipt() {
@@ -1124,39 +1487,261 @@ std::optional<Result> App::take_grant_receipt() {
 Result App::grant(const Item& item, int quantity) {
     auto& s = *state_;
     poll();
-    if (!s.status.writable || s.pending_grant || s.catalog.empty() || !s.offline() || !s.grant_ready())
+    if (!s.status.writable || s.grant_busy() || s.pending_sale || !s.offline())
         return {false, LocalizedText{L"离线物品功能当前不可用。", L"Offline item grants are currently unavailable."}};
     const auto found = std::ranges::find(s.catalog, item.id, &Item::id);
     if (found == s.catalog.end()) return {false, LocalizedText{L"请选择目录中的物品。", L"Select an item from the catalogue."}};
-    quantity = item_accepts_quantity(found->id) ? std::clamp(quantity, 1, 999) : 1;
+    return s.grant_one(*found, quantity, s.character());
+}
+
+Result App::grant_collection(std::vector<CollectionGrant> selections) {
+    auto& s = *state_;
+    poll();
+    if (selections.empty() || selections.size() > CollectionEntries{}.size())
+        return {false, {L"请选择要添加的收集缺项。", L"Select missing collection entries first."}};
+    const auto first = selections.front();
+    if (!(first.group == Collection::gestures ? can_grant_gesture() : can_grant()))
+        return {false, {L"请先载入离线角色并启用修改，或等待当前发放结束。",
+                        L"Load an offline character and enable mods, or wait for the active grant."}};
     const auto current = s.character();
+    if (first.character_generation != s.character_generation || !s.same_ready_actor(current))
+        return {false, {L"角色已切换，请重新选择收集缺项。", L"The character changed. Select the missing entries again."}};
+
+    PendingCollectionBatch batch{.actor = current, .entries = {}, .stop_reason = {}};
+    batch.entries.reserve(selections.size());
+    CollectionEntries seen;
+    for (const auto& selection : selections) {
+        const auto id = collection_grant_id(selection.group, selection.entry);
+        if (!id || selection.group != first.group || selection.character_generation != first.character_generation)
+            return {false, {L"收集选择已变化，请重新选择。", L"The collection selection changed. Select the entries again."}};
+        if (seen.test(selection.entry)) continue;
+        const auto item = std::ranges::find(s.catalog, *id, &Item::id);
+        if (item == s.catalog.end())
+            return {false, {L"所选条目在当前物品目录中不可用。", L"A selected entry is unavailable in the item catalogue."}};
+        seen.set(selection.entry);
+        batch.entries.push_back({selection, &*item});
+    }
+    if (first.group == Collection::gestures) {
+        const auto before = read_gesture_records(s.process, current.attributes);
+        if (!before || !s.same_ready_actor(current))
+            return {false, {L"暂时无法核对当前角色的动作记录。",
+                            L"Could not verify the active character's gesture records."}};
+        PendingGestureBatch pending{first.character_generation, *before, {}};
+        pending.ids.reserve(batch.entries.size());
+        for (const auto& entry : batch.entries) {
+            const auto id = entry.item->id & 0xffffu;
+            if (!before->unlocked(id).has_value())
+                return {false, {L"选中的动作记录无法核对，请刷新后重试。",
+                                L"A selected gesture record could not be verified. Refresh and try again."}};
+            pending.ids.push_back(id);
+        }
+        const auto backup = s.save_once();
+        if (!backup.ok) return backup;
+        if (!s.same_ready_actor(current))
+            return {false, {L"角色或会话已切换，未提交解锁。",
+                            L"The character or session changed before the unlock was sent."}};
+
+        const auto result = unlock_gestures(s.process, {s.status.pid, current.player, current.attributes}, pending.ids);
+        switch (result.result) {
+            case GestureUnlockResult::unlocked:
+            case GestureUnlockResult::already_unlocked:
+            case GestureUnlockResult::flag_pending:
+                return gesture_batch_receipt(pending.ids.size(), result.unlocked, result.already, result.flags_pending == 0);
+            case GestureUnlockResult::pending:
+                s.pending_grant = PendingGrant{current, std::move(pending)};
+                s.next_receipt = 0;
+                return {false, {L"已提交动作批量解锁，正在等待游戏确认…",
+                                L"Gesture batch submitted. Waiting for game confirmation…"}};
+            case GestureUnlockResult::busy:
+                return {false, {gesture_operation_busy.zh, gesture_operation_busy.en}};
+            case GestureUnlockResult::invalid:
+            case GestureUnlockResult::failed:
+                break;
+        }
+        return {false, {L"未能提交动作批量解锁，请核对当前角色后重试。",
+                        L"Could not start the gesture batch. Check the active character and try again."}};
+    }
+    s.collection_batch = std::move(batch);
+    return {true, {L"已提交选择，正在逐项核对…", L"Selection submitted. Checking each entry…"}};
+}
+
+Result App::sync_gesture_records(std::uint64_t character_generation) {
+    auto& s = *state_;
+    poll();
+    if (!can_grant_gesture())
+        return {false, {L"请先载入离线角色并启用修改，或等待当前操作结束。",
+                        L"Load an offline character and enable mods, or wait for the active operation."}};
+    const auto current = s.character();
+    if (character_generation != s.character_generation || !s.same_ready_actor(current))
+        return {false, {L"角色已切换，请重新核对动作进度。",
+                        L"The character changed. Review the gesture progress again."}};
+    const auto records = read_gesture_records(s.process, current.attributes);
+    const auto gestures = collections[collection_index(Collection::gestures)].entries;
+    if (!records || !std::ranges::all_of(gestures, [&](const auto& entry) { return records->unlocked(entry.id) == true; }))
+        return {false, {L"需确认当前角色已集齐 33 个动作才能同步。",
+                        L"All 33 gestures must be verified on the current character before syncing."}};
+
+    const auto backup = s.save_once();
+    if (!backup.ok) return backup;
+    if (!s.same_ready_actor(current))
+        return {false, {L"角色或会话已切换，未提交同步。",
+                        L"The character or session changed before the sync was sent."}};
+    switch (sync_completed_gesture_flags(s.process, {s.status.pid, current.player, current.attributes})) {
+        case GestureUnlockResult::unlocked:
+            return {true, {gesture_sync_confirmed.zh, gesture_sync_confirmed.en}};
+        case GestureUnlockResult::already_unlocked:
+            return {true, {L"游戏已处理此成就。请在 Steam 核对成就状态。",
+                           L"The game already processed this achievement. Check its status in Steam."}};
+        case GestureUnlockResult::pending:
+            s.pending_grant = PendingGrant{current, PendingGestureSync{character_generation}};
+            s.next_receipt = 0;
+            return {false, {L"已提交同步，正在等待游戏确认…", L"Sync submitted. Waiting for game confirmation…"}};
+        case GestureUnlockResult::busy:
+            return {false, {gesture_operation_busy.zh, gesture_operation_busy.en}};
+        case GestureUnlockResult::invalid:
+        case GestureUnlockResult::failed:
+        case GestureUnlockResult::flag_pending:
+            break;
+    }
+    return {false, {L"未能同步动作记录，请核对角色进度后重试。",
+                    L"Could not sync the gesture records. Check your character's progress and try again."}};
+}
+
+std::optional<LocalizedText> App::collection_grant_progress() const {
+    if (state_->pending_grant) {
+        if (const auto* gestures = std::get_if<PendingGestureBatch>(&state_->pending_grant->before)) {
+            const auto count = std::to_wstring(gestures->confirmed_unlocked);
+            const auto total = std::to_wstring(gestures->ids.size());
+            return LocalizedText{L"已解锁 " + count + L" / " + total + L" · 正在继续…",
+                                 L"Unlocked " + count + L" / " + total + L" · In progress…"};
+        }
+    }
+    if (!state_->collection_batch) return {};
+    const auto& batch = *state_->collection_batch;
+    const auto count = std::to_wstring(batch.added + batch.skipped);
+    const auto total = std::to_wstring(batch.entries.size());
+    if (!batch.stop_reason.empty())
+        return LocalizedText{L"已核对 " + count + L" / " + total + L"，等待当前操作回执。",
+                             L"Checked " + count + L" / " + total + L". Waiting for the active receipt."};
+    return LocalizedText{L"正在逐项核对 · " + count + L" / " + total,
+                         L"Checking entries · " + count + L" / " + total};
+}
+
+Result App::State::grant_one(const Item& item, int quantity, const Character& current, const CollectionGrant* collection) {
+    const bool gesture = is_gesture_catalog_id(item.id);
+    if (gesture ? !gesture_available : !grant_ready())
+        return {false, {L"暂时无法核对该操作的游戏数据。", L"The game data for this operation could not be verified."}};
+    quantity = !collection && item_accepts_quantity(item.id) ? std::clamp(quantity, 1, 999) : 1;
     const auto backup = [&] {
-        const item_timing::Scope timing(s.backed_up ? "grant.backup.reused" : "grant.backup.first");
-        return s.save_once();
+        const item_timing::Scope timing(backed_up ? "grant.backup.reused" : "grant.backup.first");
+        return save_once();
     }();
     if (!backup.ok) return backup;
-    if (!s.same_ready_actor(current)) return {false, LocalizedText{L"离线角色已经切换。", L"The active offline character changed."}};
+    if (!same_ready_actor(current)) return {false, LocalizedText{L"离线角色已经切换。", L"The active offline character changed."}};
+    if (collection && collection->group == Collection::infusions) {
+        const auto progress = read_collection_progress(process, current.attributes);
+        if (!progress || !progress->obtained[collection_index(collection->group)] || !same_ready_actor(current))
+            return {false, {L"暂时无法核对收集进度，请刷新后重试。", L"Collection progress is unavailable. Refresh and try again."}};
+        if ((*progress->obtained[collection_index(collection->group)])[collection->entry])
+            return {true, {L"当前角色已完成该收集项。", L"The character already completed this collection entry."}, 0};
+    }
+    if (gesture) {
+        const auto native_record_id = item.id & 0xffffu;
+        switch (unlock_gesture(process, {status.pid, current.player, current.attributes}, native_record_id)) {
+            case GestureUnlockResult::unlocked:
+                return {true, {L"已解锁肢体动作。", L"Gesture unlocked."}};
+            case GestureUnlockResult::flag_pending:
+                return {true, {gesture_flags_unconfirmed.zh, gesture_flags_unconfirmed.en}};
+            case GestureUnlockResult::already_unlocked:
+                return {true, {L"当前角色已经学会这个动作。", L"This character already knows the gesture."},
+                        collection ? std::optional<double>(0) : std::nullopt};
+            case GestureUnlockResult::pending:
+                pending_grant = PendingGrant{current, native_record_id, 1};
+                next_receipt = 0;
+                return {false, {L"动作解锁已提交，正在等待游戏确认…", L"Unlock submitted. Waiting for game confirmation…"}};
+            case GestureUnlockResult::busy:
+                return {false, {gesture_operation_busy.zh, gesture_operation_busy.en}};
+            case GestureUnlockResult::invalid:
+                return {false, {L"暂时无法核对当前角色的动作数据。", L"Could not verify the active character's gesture data."}};
+            case GestureUnlockResult::failed:
+                return {false, {L"游戏未能解锁这个动作。", L"The game could not unlock this gesture."}};
+        }
+    }
     const auto before = [&] {
         const item_timing::Scope timing("grant.snapshot.before");
-        return read_inventory_count(s.process, current.attributes, found->id);
+        return read_inventory_count(process, current.attributes, item.id);
     }();
-    if (!before || !s.same_ready_actor(current))
+    if (!before || !same_ready_actor(current))
         return {false, LocalizedText{
             L"当前角色的背包或库存箱尚未能稳定读取。",
             L"The character's inventory or storage box is still loading."}};
+    if (collection && collection->group < Collection::gestures && (before->carried > 0 || before->stored > 0))
+        return {true, {L"当前角色已持有该收集物品。", L"The character already has this collection item."}, 0};
 
     bool may_have_changed = false;
-    const auto submission = grant_inventory(s.process.writer(), s.at(profile::map_item), s.at(profile::give_item),
-                                            s.at(profile::addable_quantity),
-                                            {s.process.base(), current.player, current.attributes},
-                                            found->id, quantity, may_have_changed);
+    const auto submission = grant_inventory(process.writer(), at(profile::map_item), at(profile::give_item),
+                                            at(profile::addable_quantity), {process.base(), current.player, current.attributes},
+                                            item.id, quantity, may_have_changed);
     if (!may_have_changed) return submission;
     const int submitted = submission.amount ? std::min(quantity, static_cast<int>(*submission.amount)) : quantity;
-    s.pending_grant = PendingGrant{current, *before, submitted};
-    if (auto result = s.resolve_grant()) return *result;
+    pending_grant = PendingGrant{current, *before, submitted};
+    next_receipt = 0;
+    if (auto result = resolve_grant()) return *result;
     return {false, LocalizedText{
         L"请求已发出，完成后将核对背包与库存箱。",
         L"Request sent. The trainer will verify your inventory and storage box when it finishes."}};
+}
+
+bool App::can_sell_inventory() const {
+    const auto& s = *state_;
+    return s.status.writable && s.sale_verified && !s.grant_busy() && !s.pending_sale;
+}
+
+bool App::sale_pending() const {
+    return state_->pending_sale.has_value();
+}
+
+std::optional<Result> App::take_sale_receipt() {
+    return std::exchange(state_->sale_receipt, std::nullopt);
+}
+
+Result App::sell_inventory(SaleRequest request) {
+    auto& s = *state_;
+    if (!can_sell_inventory() || inventory_operation_in_flight(s.status.pid))
+        return {false, {L"当前无法出售。请载入离线角色并启用修改。",
+                        L"Selling is unavailable. Load an offline character and enable mods."}};
+    const auto current = s.character();
+    if (request.owner != InventoryOwner{s.status.pid, current.player, current.attributes} ||
+        !s.same_ready_actor(current))
+        return {false, {L"当前角色已切换，请重新选择装备。", L"The active character changed. Select the equipment again."}};
+
+    const auto backup = s.save_once();
+    if (!backup.ok) return backup;
+    const auto before = read_carried_inventory(s.process, current.attributes);
+    if (!before || !s.same_ready_actor(current))
+        return {false, {L"背包暂不可读，请稍后重试。", L"The inventory is temporarily unavailable. Try again shortly."}};
+    auto plan = plan_inventory_sale(*before, request.lines);
+    if (!plan)
+        return {false, {L"装备数量或装备状态已变化，请刷新后重新选择。",
+                        L"The quantity or equipped slots changed. Refresh and select again."}};
+    s.sale_prices.refresh(s.process);
+    for (const auto& [item, quantity] : request.lines) {
+        const auto terms = s.sale_prices.lookup(item.id);
+        if (terms.price != item.price || terms.rarity != item.rarity)
+            return {false, {L"物品资料已变化，请刷新后重新选择。",
+                            L"Item data changed. Refresh and select again."}};
+    }
+    const auto total = sale_totals(request.lines).souls;
+    if (total > inventory_soul_limit - before->souls)
+        return {false, {L"魂数将超过游戏上限，请减少出售数量。",
+                        L"This sale would exceed the soul limit. Reduce the quantity."}};
+    const auto native = execute_inventory_sale(s.process, request.owner, *plan, total);
+    if (!native.launched)
+        return {false, {L"游戏未能启动出售，请稍后重试。", L"The game could not start the sale. Try again shortly."}};
+    s.next_sale_check = 0;
+    s.pending_sale = PendingSale{current, std::move(request), std::move(*plan), before->souls, native.sold};
+    if (auto receipt = s.resolve_sale()) return *receipt;
+    return {true, {L"出售已提交，正在核对背包和魂数。", L"Sale submitted. Verifying inventory and soul balance."}};
 }
 
 int App::run_probe() const {
@@ -1164,6 +1749,7 @@ int App::run_probe() const {
     const auto current = s.character();
     const auto launch = s.launch_mode();
     const auto online = s.online_flag();
+    const auto loading = s.loading_flags();
     const auto drops = s.supported ? find_drop_lots(s.process) : std::nullopt;
     const auto counts = current.valid() ? read_inventory_count(s.process, current.attributes, 0x400001f4) : std::nullopt;
     const auto stats = current.valid() ? s.read_level_stats(current) : std::nullopt;
@@ -1174,7 +1760,12 @@ int App::run_probe() const {
                 counts ? "verified" : "unverified", stats && level_from_stats(*stats) == stats->back() ? "verified" : "unverified",
                 s.immunity_verified ? "verified" : "unverified", s.catalog.size(),
                 drops ? drops->empty_weights.size() : 0, s.process.writer() ? "present" : "absent");
+    if (loading) std::printf("loading_flags=0x%08x\n", *loading);
+    else std::printf("loading_flags=unavailable\n");
     std::printf("hit_protection_entry=%s\n", s.hit_protection_verified ? "verified" : "unverified");
+    std::printf("action_speed_entry=%s\n", s.speed_verified ? "verified" : "unverified");
+    std::printf("gesture_unlock_entry=%s\n", s.supported && verify_gesture_reward(s.process) ? "verified" : "unverified");
+    std::printf("inventory_sale_entry=%s\n", s.sale_verified ? "verified" : "unverified");
     const auto progress = read_collections();
     for (std::size_t group = 0; group < collections.size(); ++group) {
         const auto& collection = collections[group];

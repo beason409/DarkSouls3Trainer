@@ -1,6 +1,7 @@
 #pragma once
 
 #include "collection_progress.hpp"
+#include "inventory_sale.hpp"
 #include "localization.hpp"
 
 #include <array>
@@ -68,6 +69,19 @@ struct Item {
     std::wstring name_zh;
 };
 
+// Gesture game-data IDs are not inventory IDs. Reserve a separate catalogue range.
+inline constexpr std::uint32_t gesture_catalog_tag = 0xf000'0000u;
+constexpr bool is_gesture_catalog_id(std::uint32_t id) { return (id & 0xffff'0000u) == gesture_catalog_tag; }
+constexpr std::uint32_t gesture_catalog_id(std::uint32_t native_id) { return gesture_catalog_tag | native_id; }
+
+struct CollectionGrant {
+    Collection group;
+    std::size_t entry;
+    std::uint64_t character_generation;
+};
+
+std::optional<std::uint32_t> collection_grant_id(Collection group, std::size_t entry);
+
 constexpr bool item_accepts_quantity(std::uint32_t id) {
     return id < 0x0007'0000u || (id >= 0x4000'0001u && id <= 0x400f'ffffu);
 }
@@ -87,11 +101,20 @@ public:
     Result invoke(Action action, double value = 0);
     std::optional<AttributeSnapshot> read_attributes() const;
     std::optional<CollectionProgress> read_collections() const;
+    std::optional<InventoryView> read_inventory();
     Result edit_attributes(const AttributeChanges& changes);
     Result grant(const Item& item, int quantity);
+    Result grant_collection(std::vector<CollectionGrant> selections);
+    Result sync_gesture_records(std::uint64_t character_generation);
+    std::optional<LocalizedText> collection_grant_progress() const;
     std::optional<Result> take_grant_receipt();
     bool grant_pending() const;
     bool can_grant() const;
+    bool can_grant_gesture() const;
+    bool can_sell_inventory() const;
+    bool sale_pending() const;
+    Result sell_inventory(SaleRequest request);
+    std::optional<Result> take_sale_receipt();
     Result prepare_close();
     int run_probe() const;
 
