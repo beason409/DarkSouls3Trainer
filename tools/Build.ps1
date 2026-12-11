@@ -4,17 +4,7 @@ param([string]$ZigPath = $env:DS3_TRAINER_ZIG, [switch]$RunChecks, [switch]$Debu
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 if ($LaunchDebug -and !$DebugBuild) { throw '-LaunchDebug requires -DebugBuild.' }
-if (!$ZigPath) {
-    $siblingZig = Join-Path (Split-Path -Parent $project) 'VampireSurvivorsTrainer/dependencies/native-tools/zig-x86_64-windows-0.15.2/zig.exe'
-    $ZigPath = if (Test-Path -LiteralPath $siblingZig -PathType Leaf) { $siblingZig }
-               else { (Get-Command zig.exe -CommandType Application -ErrorAction SilentlyContinue).Source }
-}
-if (!$ZigPath -or !(Test-Path -LiteralPath $ZigPath -PathType Leaf)) {
-    throw 'Provide the Zig 0.15.2 executable through -ZigPath or DS3_TRAINER_ZIG.'
-}
-$ZigPath = (Resolve-Path -LiteralPath $ZigPath).Path
-$version = & $ZigPath version
-if ($LASTEXITCODE -ne 0 -or $version -ne '0.15.2') { throw 'The native build requires Zig 0.15.2.' }
+$ZigPath = & (Join-Path $project 'dev-tools/Resolve-Zig.ps1') -ZigPath $ZigPath
 
 function Invoke-Zig([string[]]$Arguments) {
     & $ZigPath @Arguments
@@ -176,10 +166,11 @@ try {
         return
     }
     $zigDirectory = Split-Path -Parent $ZigPath
+    $version = (Import-PowerShellDataFile -LiteralPath (Join-Path $project 'dev-tools/Zig.psd1')).Version
     $licensePaths = @('LICENSE', 'lib/libc/mingw/COPYING', 'lib/libcxx/LICENSE.TXT',
                       'lib/libcxxabi/LICENSE.TXT', 'lib/libunwind/LICENSE.TXT')
     $licenseSections = foreach ($license in $licensePaths) {
-        "===== Zig 0.15.2 / $license =====`r`n" + (Get-Content -LiteralPath (Join-Path $zigDirectory $license) -Raw)
+        "===== Zig $version / $license =====`r`n" + (Get-Content -LiteralPath (Join-Path $zigDirectory $license) -Raw)
     }
     Move-Item -LiteralPath $staged -Destination $executable -Force
     Copy-Item -LiteralPath (Join-Path $assets 'items-source.md') -Destination $output -Force

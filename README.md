@@ -78,14 +78,23 @@ Add Items searches both Chinese and English names and categories regardless of d
 God Mode is available in the source build. It blocks incoming hits and applies health, stamina, status and terrain protection to the current character.
 
 The Inventory page in the source build groups identical carried items. Select All Extras lets you review and adjust a batch before selling at the game's merchant prices. Include Rare Weapons opts in equipment reinforced with Twinkling Titanite or Titanite Scales. Equipped copies and at least one of each item are kept. Consumables are view-only.
-## 构建 / Build
 
-在 Windows x64 安装 Zig 0.15.2，并在项目根目录运行下列命令。源码构建生成的 EXE 位于 `artifacts/1.1/win-x64/`。
+## 开发工具与构建 / Development tools & build
+
+修改器使用 **C++20、x64 汇编和 Win32** 开发。命令行构建需要 **Zig 0.15.2** 和 **PowerShell**。VS Code 配合 Microsoft C/C++ 扩展可按 F5 调试，Inkscape 用于导出图标，Git 用于版本管理和上传检查。
+
+[开发工具文件夹](dev-tools/) · [安装与调试指南 / Setup and debugging](dev-tools/README.md) · [上传检查](PUBLISHING.md)
+
+在 Windows x64 的项目根目录运行以下命令。已有 Zig 0.15.2 时可跳过安装。安装脚本会校验官方压缩包的 SHA-256，工具只装在当前项目里。
 
 ```powershell
-pwsh -File ./tools/Build.ps1 -RunChecks
+./dev-tools/Install-Zig.ps1
+./dev-tools/Test-Environment.ps1
+./tools/Build.ps1 -DebugBuild -RunChecks -LaunchDebug
 ```
 
-普通物品目录使用本机的 `assets/items.tsv`。缺少这个文件时，程序仍能构建，物品页会显示内置的肢体动作。 [物品目录来源](assets/items-source.md) · [上传检查](PUBLISHING.md)
+以上命令运行六组检查并打开调试版。优化构建使用 `./tools/Build.ps1 -RunChecks`，输出到 `artifacts/1.1/win-x64/`。公开源码不含本机的 `assets/items.tsv`，缺少时仍能构建，物品添加页会列出内置的肢体动作。[物品目录来源](assets/items-source.md)
+
+Build with PowerShell and Zig 0.15.2 on Windows x64. The commands above install a project-local compiler, check the environment, run the tests and open the debug build. See the [developer guide](dev-tools/README.md) for offline setup and VS Code debugging.
 
 游戏结构和版本经本机 Steam 文件核对，并参考了公开练习工具和社区表。 [SilkySouls3](https://github.com/borgCode/SilkySouls3/tree/137f63c) · [The Grand Archives](https://github.com/The-Grand-Archives/Dark-Souls-III-CT-TGA)

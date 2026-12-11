@@ -8,6 +8,12 @@ README.md
 assets/App.ico
 assets/App.svg
 assets/items-source.md
+dev-tools/Export-Icon.ps1
+dev-tools/Install-Zig.ps1
+dev-tools/README.md
+dev-tools/Resolve-Zig.ps1
+dev-tools/Test-Environment.ps1
+dev-tools/Zig.psd1
 docs/images/attributes-en.jpg
 docs/images/attributes-zh-CN.jpg
 docs/images/combat-en.jpg
