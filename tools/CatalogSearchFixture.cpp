@@ -32,6 +32,9 @@ int main() {
     const auto sword = make_catalog_search_key({L"Black Knight Greatsword", L"黑骑士大剑", L"武器", L"Weapons", L"Weapon", L"0x005D8950"});
     const auto long_sword = make_catalog_search_key({L"Blessed Longsword", L"祝福长剑", L"武器", L"Weapons", L"0x001EB108"});
     const auto gesture = make_catalog_search_key({L"Point Forward", L"向前指", L"肢体动作", L"Gestures", L"Gesture"});
+    const auto fields = make_catalog_search_key({L"", L"ＦＩＲＥ", L"", L"余烬", L"长剑", L"God’s", L""});
+    expect(fields.text == L"fire\n余烬\n长剑\ngod's\n" && matches(fields, L"fire 长剑") &&
+           !matches(fields, L"fire余") && !matches(fields, L"烬长"), "empty aliases and text field boundaries");
 
     expect(matches(ember, L"ＥＭＢＥＲ") && matches(ember, L"余火") && matches(ember, L"余烬"),
            "visible English and Chinese names plus alias");
@@ -48,6 +51,8 @@ int main() {
            "empty input and no result");
 
     if (GetModuleHandleW(L"icu.dll")) {
+        expect(matches(fields, L"yujin") && matches(fields, L"changjian") && !matches(fields, L"jinchang"),
+               "pinyin must not join neighboring fields");
         expect(matches(ember, L"yujin") && matches(ember, L"yu jin") && matches(ember, L"jin") &&
                matches(ember, L"yj"), "compact, spaced, internal syllable and initials for Ember alias");
         expect(matches(farron, L"yujin") && matches(giant, L"yujin") && matches(profaned, L"yujin") && matches(sage, L"yujin"),

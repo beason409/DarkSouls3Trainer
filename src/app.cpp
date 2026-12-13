@@ -29,6 +29,13 @@ namespace {
 
 constexpr std::size_t action_count = static_cast<std::size_t>(Action::count);
 constexpr std::size_t index(Action action) { return static_cast<std::size_t>(action); }
+constexpr auto apply_order = [] {
+    std::array<std::size_t, action_count> order{};
+    std::iota(order.begin(), order.end(), 0);
+    // Resume movement before potentially rebuilding an entire loot table.
+    std::swap(order[index(Action::speed)], order[index(Action::drop_rate)]);
+    return order;
+}();
 constexpr bool continuous_action(Action action) {
     return action == Action::god_mode ||
            (action >= Action::health && action <= Action::enemy_freeze && action != Action::souls_add &&
@@ -305,7 +312,8 @@ struct App::State {
     HitProtection hit_protection;
     ActionSpeed action_speed;
     bool immunity_applied{};
-    std::uintptr_t active_drop_table{};
+    std::optional<DropLots> applied_drops;
+    item_timing::Time speed_resume{}, drops_resume{};
     std::uintptr_t active_terrain_table{};
     std::optional<Position> saved, undo;
     std::optional<PendingGrant> pending_grant;
@@ -347,7 +355,7 @@ struct App::State {
     std::optional<Result> resolve_sale();
     bool sync_immunity(const Character& current, bool enabled);
     bool apply(Action action, const Character& current, double value);
-    bool apply_drop_rate();
+    bool apply_drop_rate(const Character& current);
     bool apply_terrain_immunity(const Character& current);
     bool apply_god_mode(const Character& current);
     void refill_meter(const Character& current, unsigned offset);
@@ -674,14 +682,14 @@ std::optional<Result> App::State::resolve_sale() {
         return fail({L"角色已切换，请回到原角色核对本次出售。", L"The character changed. Check the sale on the original character."});
     const auto after = same_loaded_actor(sale.actor) ? read_carried_inventory(process, current.attributes) : std::nullopt;
     if (after && same_loaded_actor(sale.actor)) {
-        const auto verified = verify_sold_copies(*after, sale.request.lines, sale.plan);
+        const auto verified = verify_sold_copies(*after, sale.request.lines, sale.plan, sale.sold);
         if (verified && !verified->quantity && sale.sold == 0)
-            return fail({L"游戏未完成出售，所选装备仍在背包中。", L"The sale did not complete. The equipment is still in your inventory."});
-        if (verified && verified->quantity && (!sale.sold || *sale.sold == verified->quantity)) {
+            return fail({L"未售出物品。请检查装备栏、快捷栏及已记忆的法术。", L"No items sold. Check equipped items, quick slots and attuned spells."});
+        if (verified && verified->quantity) {
             const auto count = std::to_wstring(verified->quantity);
             if (after->souls >= static_cast<std::int64_t>(sale.wallet_before) + verified->souls) {
-                const auto units = verified->quantity == sale.plan.size() ? count
-                    : count + L"/" + std::to_wstring(sale.plan.size());
+                const auto requested = sale_totals(sale.request.lines).quantity;
+                const auto units = verified->quantity == requested ? count : count + L"/" + std::to_wstring(requested);
                 const auto total = std::to_wstring(verified->souls);
                 pending_sale.reset();
                 return Result{true, {L"已出售 " + units + L" 件，获得 " + total + L" 魂。",
@@ -709,6 +717,7 @@ bool App::State::patch(Action action, profile::Patch patch_data) {
 }
 
 bool App::State::undo_changes(Action action) {
+    if (action == Action::drop_rate) applied_drops.reset();
     if (!journal.contains(action)) return true;
     if (!process.writer() || !can_write_now()) return false;
     return journal.release(process, action, [&](const WriteOwner& owner) {
@@ -730,11 +739,16 @@ bool App::State::recover_inactive() {
     const bool hit_pending = !god_mode_active && hit_protection.owned();
     const bool immunity_pending = immunity_uncertain || status_active != immunity_applied || (!status_active && immunity.owned());
     const bool speed_pending = !active[index(Action::speed)] && action_speed.owned();
+    const auto needs_restore = [&](std::size_t i) {
+        // Only a fully applied table is eligible for revalidation after loading.
+        if (i == index(Action::drop_rate) && status.armed && requests[i] && applied_drops) return false;
+        return !active[i] && journal.contains(static_cast<Action>(i));
+    };
     if (!hit_pending && !immunity_pending && !speed_pending) {
         if (journal.empty()) return true;
         bool journal_pending = false;
         for (std::size_t i = 0; i < action_count && !journal_pending; ++i)
-            journal_pending = !active[i] && journal.contains(static_cast<Action>(i));
+            journal_pending = needs_restore(i);
         if (!journal_pending) return true;
     }
     if (!process.alive() || !can_write_now()) return false;
@@ -747,7 +761,7 @@ bool App::State::recover_inactive() {
     }
     // An action can share a field with another action that is still active.
     for (std::size_t i = 0; i < action_count; ++i) {
-        if (!active[i] && !undo_changes(static_cast<Action>(i))) recovered = false;
+        if (needs_restore(i) && !undo_changes(static_cast<Action>(i))) recovered = false;
     }
     if (!status.armed) process.lock();
     return recovered;
@@ -759,6 +773,7 @@ bool App::State::relock() {
     stop_collection_batch({L"修改已关闭。", L"Mods were disabled."});
     action_speed.disarm();
     requests.fill(std::nullopt);
+    speed_resume = drops_resume = {};
     active.fill(false);
     next_attempt.fill(0);
     saved.reset();
@@ -788,15 +803,30 @@ void App::State::suspend_session() {
     undo.reset();
 }
 
-bool App::State::apply_drop_rate() {
-    const auto lots = find_drop_lots(process);
-    if (!lots || lots->empty_weights.empty()) return false;
+bool App::State::apply_drop_rate(const Character& current) {
+    if (applied_drops) {
+        const item_timing::Scope timing("reload.drops.recheck");
+        const auto state = inspect_drop_lots(process, *applied_drops);
+        if (state == DropLotState::unavailable || !same_ready_actor(current)) return false;
+        if (state == DropLotState::applied) return true;
+        if (state == DropLotState::original || state == DropLotState::replaced) {
+            // The old fields are already restored or belong to a detached table.
+            journal.commit(Action::drop_rate);
+            applied_drops.reset();
+        } else if (!undo_changes(Action::drop_rate)) {
+            return false;
+        }
+    }
+    const item_timing::Scope timing("reload.drops.apply");
+    auto lots = find_drop_lots(process);
+    if (!lots || lots->empty_weights.empty() || !same_ready_actor(current)) return false;
     for (const auto& weight : lots->empty_weights) {
         if (!change(Action::drop_rate, {weight.address, {OwnerKind::drop_table, lots->table}, UINT16_MAX, 2},
                     0, weight.weight))
             return false;
     }
-    active_drop_table = lots->table;
+    if (drop_lot_table(process) != lots->table || !same_ready_actor(current)) return false;
+    applied_drops = std::move(lots);
     return true;
 }
 
@@ -870,7 +900,7 @@ bool App::State::apply(Action action, const Character& current, double value) {
             return flag(current.player + 0x1eea, 0x08, OwnerKind::player, current.player) && debug(4);
         case Action::weight: return patch(action, profile::weight);
         case Action::durability: return patch(action, profile::durability);
-        case Action::drop_rate: return apply_drop_rate();
+        case Action::drop_rate: return apply_drop_rate(current);
         case Action::one_hit: return debug(1);
         case Action::enemy_freeze:
             // The movement switch alone leaves AI and attack animation requests running.
@@ -880,9 +910,11 @@ bool App::State::apply(Action action, const Character& current, double value) {
         case Action::terrain_immunity: return apply_terrain_immunity(current);
         case Action::god_mode: return apply_god_mode(current);
         case Action::souls_keep: return patch(action, profile::souls_keep);
-        case Action::speed:
+        case Action::speed: {
+            const item_timing::Scope timing("reload.speed.apply");
             return speed_verified && action_speed.install(process, current.player, current.behavior, current.physics,
                                                           static_cast<float>(value));
+        }
         default: return tick(action, current);
     }
 }
@@ -1103,6 +1135,7 @@ App::~App() { state_->relock(); }
 
 void App::poll() {
     auto& s = *state_;
+    s.status.confirming_character = false;
     const auto now = GetTickCount64();
     if (!s.process.alive()) {
         if (s.process.base()) {
@@ -1134,7 +1167,7 @@ void App::poll() {
             s.soul_backup_failure.clear();
             s.next_attempt.fill(0);
             s.next_recovery = s.next_receipt = s.next_grant_check = 0;
-            s.active_drop_table = 0;
+            s.applied_drops.reset();
             s.active_terrain_table = 0;
             s.next_scan = now;
         }
@@ -1143,7 +1176,7 @@ void App::poll() {
         const bool armed = s.status.armed;
         s.status = {false, false, 0, armed
             ? LocalizedText{L"修改模式已启用，等待游戏启动。", L"Offline mods are enabled. Waiting for the game to start."}
-            : LocalizedText{L"等待 DARK SOULS III 运行", L"Waiting for DARK SOULS III"}, armed};
+            : LocalizedText{L"离线修改已关闭，等待游戏启动。", L"Offline mods are off. Waiting for the game to start."}, armed};
         s.supported = s.backed_up = s.immunity_verified = s.hit_protection_verified = s.speed_verified = s.sale_verified = false;
         const auto pid = Process::find();
         if (!pid) return;
@@ -1196,7 +1229,15 @@ void App::poll() {
     const Character current = s.character();
     const bool living = current.valid() && s.process.read<int>(current.stats + 0xd8).value_or(0) > 0;
     const bool ready = living && s.observed == current;
-    if (living && !ready) ++s.character_generation;
+    if (living && !ready) {
+        ++s.character_generation;
+        s.next_recovery = 0;
+        s.next_attempt[index(Action::speed)] = 0;
+        s.next_attempt[index(Action::drop_rate)] = 0;
+        const auto first_seen = item_timing::now();
+        s.speed_resume = s.requests[index(Action::speed)] ? first_seen : item_timing::Time{};
+        s.drops_resume = s.requests[index(Action::drop_rate)] ? first_seen : item_timing::Time{};
+    }
     s.observed = living ? std::make_optional(current) : std::nullopt;
     if (!ready) {
         s.stop_collection_batch({L"角色离开或重新载入。", L"The character left or reloaded."});
@@ -1211,7 +1252,8 @@ void App::poll() {
         s.active[index(action)] = s.status.armed && s.requests[index(action)] && s.journal.contains(action) &&
                                  s.patch_matches(keep, keep.modified);
     }
-    if (s.active[index(Action::drop_rate)] && drop_lot_table(s.process) != s.active_drop_table)
+    if (s.active[index(Action::drop_rate)] &&
+        (!s.applied_drops || drop_lot_table(s.process) != s.applied_drops->table))
         s.active[index(Action::drop_rate)] = false;
     if (s.active[index(Action::terrain_immunity)] && terrain_table(s.process) != s.active_terrain_table)
         s.active[index(Action::terrain_immunity)] = false;
@@ -1222,9 +1264,10 @@ void App::poll() {
         return;
     }
     if (!ready) {
+        s.status.confirming_character = living && s.status.armed;
         s.status.message = s.status.armed
             ? LocalizedText{L"角色加载中，已保留开关选择。", L"Your character is loading. Selected settings are queued."}
-            : LocalizedText{L"已识别 1.15.2，请载入角色。", L"Version 1.15.2 detected. Load a character to continue."};
+            : LocalizedText{L"离线修改已关闭，等待角色载入。", L"Offline mods are off. Waiting for a character."};
         return;
     }
     if (s.pending_grant && now >= s.next_receipt) {
@@ -1236,7 +1279,7 @@ void App::poll() {
         if (auto result = s.resolve_sale()) s.sale_receipt = std::move(result);
     }
     if (!s.status.armed) {
-        s.set_status_message({L"Steam 1.15.2 · 离线角色已就绪。", L"Steam 1.15.2 · Offline character ready."});
+        s.set_status_message({L"离线角色已就绪，修改已关闭。", L"Offline character ready. Mods are off."});
         return;
     }
     if (!s.can_write_now()) return;
@@ -1277,7 +1320,8 @@ void App::poll() {
                               read_unlocked_gesture(s.process, current.attributes, 1).has_value();
         s.next_grant_check = now + 500;
     }
-    for (std::size_t i = 0; i < action_count; ++i) {
+    bool publish_timing = false;
+    for (const auto i : apply_order) {
         if (!s.requests[i] || now < s.next_attempt[i]) continue;
         const auto action = static_cast<Action>(i);
         if (action == Action::souls_unlimited && s.pending_sale) continue;
@@ -1290,11 +1334,20 @@ void App::poll() {
             }
             s.soul_backup_failure.clear();
         }
-        if (!s.active[i]) s.active[i] = s.apply(action, current, *s.requests[i]);
-        else if (action == Action::souls_unlimited)
+        if (!s.active[i]) {
+            s.active[i] = s.apply(action, current, *s.requests[i]);
+            if (s.active[i] && (action == Action::speed || action == Action::drop_rate)) {
+                const bool speed = action == Action::speed;
+                auto& start = speed ? s.speed_resume : s.drops_resume;
+                item_timing::mark(speed ? "reload.speed.ready" : "reload.drops.ready", std::exchange(start, {}));
+                publish_timing = true;
+            }
+        } else if (action == Action::souls_unlimited)
             s.active[i] = s.tick(action, current);
         if (s.active[i]) continue;
-        s.next_attempt[i] = now + 300;
+        const bool reload_sensitive = action == Action::speed || action == Action::drop_rate;
+        s.next_attempt[i] = now + (reload_sensitive ? 60 : 300);
+        if (action == Action::drop_rate && s.applied_drops) continue;
         if (s.undo_changes(action) && s.recover_inactive()) continue;
         s.status.writable = false;
         s.status.message = LocalizedText{
@@ -1302,6 +1355,7 @@ void App::poll() {
             L"The update did not complete. Recovery information was retained and further operations are paused."};
         return;
     }
+    if (publish_timing) item_timing::flush();
     if (!s.pending_grant && s.requests[index(Action::souls_unlimited)] && !s.backed_up &&
         !s.soul_backup_failure.empty())
         s.status.message = s.soul_backup_failure;
@@ -1327,23 +1381,43 @@ bool App::available(Action action) const {
     return true;
 }
 
-Result App::unlock() {
+Result Status::not_ready() const {
+    if (!armed) return {false, {L"请先点击「启用离线修改」。", L"Click Enable Offline Mods first."}};
+    if (!writable && !message.empty()) return {false, message};
+    return {false, {L"请等待离线角色就绪。", L"Wait for your offline character to be ready."}};
+}
+
+Result App::set_mods_enabled(bool enabled) {
     auto& s = *state_;
-    if (s.status.armed) {
+    if (enabled == s.status.armed) return {true, s.status.message};
+    if (!enabled) {
         if (!s.relock()) {
             s.status.message = LocalizedText{
                 L"已暂停修改。恢复记录仍在，等离线角色重新就绪后继续恢复。",
                 L"Mods are paused. Restoration will resume when an offline character is ready."};
             return {false, s.status.message};
         }
-        s.status.message = LocalizedText{L"已退出修改模式。", L"Offline mod mode is off."};
-        return {true, LocalizedText{L"已关闭临时改动并退出修改模式。", L"Temporary changes were cleared and offline mod mode is off."}};
+        s.status.message = LocalizedText{L"离线修改已关闭。", L"Offline mods are off."};
+        return {true, LocalizedText{L"离线修改已关闭，临时改动已恢复。", L"Offline mods are off. Temporary changes have been restored."}};
     }
     s.status.armed = true;
     s.status.message = s.status.found
         ? LocalizedText{L"修改模式已启用，等待离线角色就绪。", L"Offline mods are enabled. Waiting for an offline character."}
         : LocalizedText{L"修改模式已启用，等待游戏启动。", L"Offline mods are enabled. Waiting for the game to start."};
     return {true, s.status.message};
+}
+
+bool App::update_requested_speed(double value) {
+    auto& s = *state_;
+    constexpr auto i = index(Action::speed);
+    if (!s.requests[i] || !std::isfinite(value)) return false;
+    value = std::clamp(value, 0.1, 10.0);
+    if (*s.requests[i] == value) return false;
+    // The next worker poll restores the old setting before applying the new one.
+    s.requests[i] = value;
+    s.active[i] = false;
+    s.next_attempt[i] = 0;
+    return true;
 }
 
 Result App::invoke(Action action, double value) {
@@ -1354,6 +1428,8 @@ Result App::invoke(Action action, double value) {
                                      std::ranges::find(god_mode_components, action) != god_mode_components.end();
     if (s.requests[i]) {
         s.requests[i].reset();
+        if (action == Action::speed) s.speed_resume = {};
+        if (action == Action::drop_rate) s.drops_resume = {};
         s.next_attempt[i] = 0;
         if (covered_by_god_mode)
             return {true, {L"已关闭单独开关。无敌模式仍提供这项保护。",
@@ -1442,9 +1518,7 @@ Result App::edit_attributes(const AttributeChanges& changes) {
     poll();
     auto& s = *state_;
     const auto current = s.character();
-    if (!s.status.writable || !s.same_ready_actor(current))
-        return {false, {L"请先启用离线修改并载入角色，再应用属性。",
-                        L"Enable Offline Mods and load a character before applying attributes."}};
+    if (!s.status.writable || !s.same_ready_actor(current)) return s.status.not_ready();
     if (s.observed != current || changes.baseline.character_generation != s.character_generation)
         return {false, {L"已切换角色或重新载入，请核对当前属性后再编辑。",
                         L"The character changed or reloaded. Review the current attributes before editing."}};
@@ -1500,9 +1574,9 @@ Result App::grant_collection(std::vector<CollectionGrant> selections) {
     if (selections.empty() || selections.size() > CollectionEntries{}.size())
         return {false, {L"请选择要添加的收集缺项。", L"Select missing collection entries first."}};
     const auto first = selections.front();
+    if (!s.status.writable) return s.status.not_ready();
     if (!(first.group == Collection::gestures ? can_grant_gesture() : can_grant()))
-        return {false, {L"请先载入离线角色并启用修改，或等待当前发放结束。",
-                        L"Load an offline character and enable mods, or wait for the active grant."}};
+        return {false, {L"暂时无法发放，请稍后重试。", L"Grants are unavailable. Try again shortly."}};
     const auto current = s.character();
     if (first.character_generation != s.character_generation || !s.same_ready_actor(current))
         return {false, {L"角色已切换，请重新选择收集缺项。", L"The character changed. Select the missing entries again."}};
@@ -1568,9 +1642,9 @@ Result App::grant_collection(std::vector<CollectionGrant> selections) {
 Result App::sync_gesture_records(std::uint64_t character_generation) {
     auto& s = *state_;
     poll();
+    if (!s.status.writable) return s.status.not_ready();
     if (!can_grant_gesture())
-        return {false, {L"请先载入离线角色并启用修改，或等待当前操作结束。",
-                        L"Load an offline character and enable mods, or wait for the active operation."}};
+        return {false, {L"暂时无法同步动作，请稍后重试。", L"Gesture sync is unavailable. Try again shortly."}};
     const auto current = s.character();
     if (character_generation != s.character_generation || !s.same_ready_actor(current))
         return {false, {L"角色已切换，请重新核对动作进度。",
@@ -1707,13 +1781,13 @@ std::optional<Result> App::take_sale_receipt() {
 
 Result App::sell_inventory(SaleRequest request) {
     auto& s = *state_;
+    if (!s.status.writable) return s.status.not_ready();
     if (!can_sell_inventory() || inventory_operation_in_flight(s.status.pid))
-        return {false, {L"当前无法出售。请载入离线角色并启用修改。",
-                        L"Selling is unavailable. Load an offline character and enable mods."}};
+        return {false, {L"暂时无法出售，请稍后重试。", L"Selling is unavailable. Try again shortly."}};
     const auto current = s.character();
     if (request.owner != InventoryOwner{s.status.pid, current.player, current.attributes} ||
         !s.same_ready_actor(current))
-        return {false, {L"当前角色已切换，请重新选择装备。", L"The active character changed. Select the equipment again."}};
+        return {false, {L"当前角色已切换，请重新选择物品。", L"The active character changed. Select the items again."}};
 
     const auto backup = s.save_once();
     if (!backup.ok) return backup;
@@ -1722,12 +1796,12 @@ Result App::sell_inventory(SaleRequest request) {
         return {false, {L"背包暂不可读，请稍后重试。", L"The inventory is temporarily unavailable. Try again shortly."}};
     auto plan = plan_inventory_sale(*before, request.lines);
     if (!plan)
-        return {false, {L"装备数量或装备状态已变化，请刷新后重新选择。",
+        return {false, {L"物品数量或装备状态已变化，请刷新后重新选择。",
                         L"The quantity or equipped slots changed. Refresh and select again."}};
     s.sale_prices.refresh(s.process);
     for (const auto& [item, quantity] : request.lines) {
         const auto terms = s.sale_prices.lookup(item.id);
-        if (terms.price != item.price || terms.rarity != item.rarity)
+        if (terms.price != item.price || terms.rarity != item.rarity || terms.shield != item.shield)
             return {false, {L"物品资料已变化，请刷新后重新选择。",
                             L"Item data changed. Refresh and select again."}};
     }

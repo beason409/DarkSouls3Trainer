@@ -16,8 +16,12 @@ dev-tools/Test-Environment.ps1
 dev-tools/Zig.psd1
 docs/images/attributes-en.jpg
 docs/images/attributes-zh-CN.jpg
+docs/images/collections-en.jpg
+docs/images/collections-zh-CN.jpg
 docs/images/combat-en.jpg
 docs/images/combat-zh-CN.jpg
+docs/images/inventory-en.jpg
+docs/images/inventory-zh-CN.jpg
 docs/images/items-en.jpg
 docs/images/items-zh-CN.jpg
 docs/images/resources-en.jpg

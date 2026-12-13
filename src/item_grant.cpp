@@ -487,8 +487,9 @@ static_assert(offsetof(SaleParameters, adjust) == 0x48 && offsetof(SaleParameter
 static_assert(offsetof(SaleParameters, wallet_limit) == 0x58 && offsetof(SaleParameters, quantity) == 0x5c);
 static_assert(offsetof(SaleParameters, total_price) == 0x60 && sizeof(SaleParameters) == 0x68);
 static_assert(sizeof(SaleSlot) == 8 && offsetof(SaleSlot, handle) == 4);
-static_assert(sizeof(SaleCopy) == 0x18 && offsetof(SaleCopy, retained) == 8 &&
-              offsetof(SaleCopy, item_id) == 0x10 && offsetof(SaleCopy, unit_price) == 0x14);
+static_assert(sizeof(SaleCopy) == 0x20 && offsetof(SaleCopy, retained) == 8 &&
+              offsetof(SaleCopy, item_id) == 0x10 && offsetof(SaleCopy, unit_price) == 0x14 &&
+              offsetof(SaleCopy, before) == 0x18 && offsetof(SaleCopy, quantity) == 0x1c);
 
 Result win_error(const wchar_t* zh, const wchar_t* en) {
     const auto error = std::to_wstring(GetLastError());
@@ -749,8 +750,19 @@ SaleExecution execute_inventory_sale(const Process& process, const InventoryOwne
                                      std::int64_t total_price) {
     const HANDLE writer = process.writer();
     if (!writer || GetProcessId(writer) != owner.pid || !verify_inventory_sale(process) ||
-        plan.empty() || plan.size() > inventory_entry_limit || total_price < 0 || total_price > inventory_soul_limit)
+        plan.empty() || plan.size() > inventory_entry_limit || total_price <= 0 || total_price > inventory_soul_limit)
         return {};
+
+    std::int64_t remaining = total_price;
+    std::uint64_t requested_units{};
+    for (const auto& slot : plan) {
+        if (!slot.quantity || slot.quantity > slot.before || slot.before > inventory_quantity_limit ||
+            slot.unit_price <= 0) return {};
+        remaining -= static_cast<std::int64_t>(slot.unit_price) * slot.quantity;
+        if (remaining < 0) return {};
+        requested_units += slot.quantity;
+    }
+    if (remaining) return {};
 
     const auto base = process.base();
     const SaleParameters data{
@@ -792,7 +804,7 @@ SaleExecution execute_inventory_sale(const Process& process, const InventoryOwne
         return {true, std::nullopt};
     }
     DWORD sold{};
-    if (!GetExitCodeThread(invocation->thread, &sold) || sold > plan.size())
+    if (!GetExitCodeThread(invocation->thread, &sold) || sold > requested_units)
         return {true, std::nullopt};
     return {true, static_cast<unsigned>(sold)};
 }

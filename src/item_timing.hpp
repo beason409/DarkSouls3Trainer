@@ -23,13 +23,21 @@ public:
         if (enabled) entries.reserve(2048);
     }
 
-    ~Samples() {
+    ~Samples() { flush(); }
+
+    // Publish completed measurements without requiring the debug window to close.
+    void flush() {
         if (!enabled) return;
-        if (auto* file = _wfopen(path, L"wb")) {
-            std::fputs("stage\tms\n", file);
-            for (const auto& entry : entries)
+        const std::scoped_lock lock(mutex);
+        if (published == entries.size()) return;
+        if (auto* file = _wfopen(path, published ? L"ab" : L"wb")) {
+            if (!published) std::fputs("stage\tms\n", file);
+            for (auto i = published; i < entries.size(); ++i) {
+                const auto& entry = entries[i];
                 std::fprintf(file, "%s\t%.6f\n", entry.stage, entry.milliseconds);
-            std::fclose(file);
+            }
+            const bool ok = !std::ferror(file);
+            if (std::fclose(file) == 0 && ok) published = entries.size();
         }
     }
 
@@ -45,6 +53,7 @@ private:
     wchar_t path[MAX_PATH]{};
     std::mutex mutex;
     std::vector<Entry> entries;
+    std::size_t published{};
 };
 
 inline Samples& samples() {
@@ -53,12 +62,14 @@ inline Samples& samples() {
 }
 
 inline Time now() { return samples().enabled ? Clock::now() : Time{}; }
+inline void flush() { samples().flush(); }
 
 inline void mark(const char* stage, Time start) {
     if (start != Time{}) samples().add(stage, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
 }
 #else
 inline Time now() { return {}; }
+inline void flush() {}
 inline void mark(const char*, Time) {}
 #endif
 

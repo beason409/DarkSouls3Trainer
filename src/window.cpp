@@ -61,11 +61,14 @@ constexpr int inventory_list_id = 136;
 constexpr int inventory_filter_id = 137;
 constexpr int inventory_quantity_id = 138;
 constexpr int inventory_sell_id = 139;
-constexpr int inventory_select_all_id = 140;
+constexpr int inventory_clear_id = 140;
 constexpr int inventory_rare_id = 141;
 constexpr int inventory_bulk_item_id = 142;
 constexpr int collection_add_id = 143;
 constexpr int collection_select_all_id = 144;
+constexpr int inventory_category_id = 145;
+constexpr int speed_decrease_id = 160;
+constexpr int speed_increase_id = 161;
 constexpr int action_id = 200;
 constexpr int hotkey_bind_id = 400;
 constexpr int attribute_value_id = 500;
@@ -76,6 +79,7 @@ constexpr int item_page_timer = 4;
 constexpr int layout_timer = 5;
 constexpr int item_wheel_timer = 6;
 constexpr int item_thumb_timer = 7;
+constexpr int speed_step_timer = 8;
 constexpr UINT item_selection_message = WM_APP + 1;
 constexpr UINT item_accessibility_message = WM_APP + 2;
 constexpr UINT app_work_message = WM_APP + 3;
@@ -99,6 +103,25 @@ constexpr int collection_add_width = 176;
 constexpr ULONGLONG collection_sample_ms = 1000;
 constexpr ULONGLONG inventory_sample_ms = 1000;
 constexpr std::array inventory_count_columns{56, 77, 66, 80, 76};
+constexpr int inventory_category_label_width = 86;
+struct InventoryCategoryButton {
+    SaleCategory category;
+    Phrase label;
+};
+constexpr InventoryCategoryButton inventory_categories[] = {
+    {SaleCategory::all, {L"全部", L"All"}},
+    {SaleCategory::weapons, {L"武器", L"Weapons"}},
+    {SaleCategory::armor, {L"防具", L"Armor"}},
+    {SaleCategory::rings, {L"戒指", L"Rings"}},
+    {SaleCategory::goods, {L"道具", L"Goods"}},
+    {SaleCategory::ammunition, {L"箭矢", L"Ammo"}},
+    {SaleCategory::spells, {L"法术", L"Spells"}},
+    {SaleCategory::shields, {L"盾牌", L"Shields"}},
+};
+
+constexpr bool has_rare_variants(SaleCategory category) {
+    return category == SaleCategory::weapons || category == SaleCategory::shields;
+}
 
 constexpr COLORREF canvas = RGB(23, 27, 29);
 constexpr COLORREF rail = RGB(30, 36, 39);
@@ -118,6 +141,7 @@ constexpr Phrase online_warning{
 
 enum class Page { combat, resources, stats, items, collections, inventory };
 enum class ToggleState { off, preset, waiting, applied };
+enum class SpeedStep { idle, timer, queued };
 enum class ItemFilter { initial, search, category };
 
 struct PageInfo {
@@ -138,7 +162,8 @@ constexpr PageInfo pages[] = {
      {L"", L""}, {L"", L""}},
     {{L"收集成就", L"Collections"}, {L"载入角色后自动读取收集进度", L"Collection progress updates while a character is loaded"},
      {L"", L""}, {L"", L""}},
-    {{L"背包管理", L"Inventory"}, {L"查看随身物品并远程出售重复装备", L"View carried items and remotely sell extra equipment"},
+    {{L"背包管理", L"Inventory"}, {L"武器和盾牌按质变与强化等级区分。每种至少留 1 件，已装备物品受保护。",
+                                  L"Keep at least one of each variant or stack. Equipped items are protected."},
      {L"", L""}, {L"", L""}},
 };
 
@@ -150,6 +175,7 @@ struct Feature {
     Phrase label;
     Hotkey default_hotkey;
     bool toggle;
+    Phrase description{};
 };
 
 constexpr Feature features[] = {
@@ -163,9 +189,12 @@ constexpr Feature features[] = {
     {Action::souls_unlimited, Page::resources, 0, 2, {L"无限魂", L"Infinite Souls"}, {VK_NUMPAD8, 0}, true},
     {Action::souls_add, Page::resources, 0, 3, {L"增加魂", L"Add Souls"}, {VK_NUMPAD9, 0}, false},
     {Action::one_hit, Page::combat, 1, 0, {L"一击必杀", L"One-Hit Kill"}, {VK_NUMPAD0, 0}, true},
-    {Action::position_save, Page::resources, 1, 0, {L"保存位置", L"Save Position"}, {VK_DECIMAL, 0}, false},
-    {Action::position_warp, Page::resources, 1, 1, {L"瞬间转移", L"Teleport"}, {VK_ADD, 0}, false},
-    {Action::position_undo, Page::resources, 1, 2, {L"撤销瞬移", L"Undo Teleport"}, {VK_SUBTRACT, 0}, false},
+    {Action::position_save, Page::resources, 1, 0, {L"保存位置", L"Save Position"}, {VK_DECIMAL, 0}, false,
+        {L"记录当前位置和朝向", L"Save spot and facing"}},
+    {Action::position_warp, Page::resources, 1, 1, {L"瞬间转移", L"Teleport"}, {VK_ADD, 0}, false,
+        {L"传送到已保存的位置", L"Go to saved spot"}},
+    {Action::position_undo, Page::resources, 1, 2, {L"撤销瞬移", L"Undo Teleport"}, {VK_SUBTRACT, 0}, false,
+        {L"返回上次传送前的位置", L"Return to prior spot"}},
     {Action::speed, Page::resources, 1, 3, {L"角色动作速度", L"Action Speed"}, {VK_PRIOR, 0}, true},
     {Action::souls_keep, Page::resources, 0, 4, {L"死亡不掉落魂", L"Keep Souls on Death"}, {VK_NEXT, 0}, true},
     {Action::status_immunity, Page::combat, 1, 1, {L"免疫异常状态", L"Status Immunity"}, {VK_NUMPAD1, MOD_ALT}, true},
@@ -299,7 +328,7 @@ bool edit_control(HWND window) {
 }
 
 const wchar_t* mode_button_text(const Status& status, Language language) {
-    return status.armed ? localized(language, L"退出修改模式", L"Disable Mods")
+    return status.armed ? localized(language, L"关闭离线修改", L"Disable Mods")
                         : localized(language, L"启用离线修改", L"Enable Offline Mods");
 }
 
@@ -329,7 +358,6 @@ using AppOperation = std::function<Result(App&)>;
 
 struct FeatureFeedback {
     HWND input{};
-    bool integral = true;
     bool reset_attributes{};
 };
 
@@ -398,6 +426,9 @@ struct Window {
     HWND item_page_caption = nullptr;
     HWND souls = nullptr;
     HWND speed = nullptr;
+    HWND speed_decrease = nullptr;
+    HWND speed_increase = nullptr;
+    SpeedStep speed_step = SpeedStep::idle;
     HWND apply_attributes_button = nullptr;
     std::array<HWND, collection_count> collection_groups{};
     HWND collection_filter = nullptr;
@@ -418,19 +449,22 @@ struct Window {
     HWND inventory_list = nullptr;
     HWND inventory_quantity = nullptr;
     HWND inventory_sell = nullptr;
-    HWND inventory_select_all = nullptr;
+    std::array<HWND, std::size(inventory_categories)> inventory_category_buttons{};
+    HWND inventory_clear = nullptr;
     HWND inventory_rare = nullptr;
     HWND inventory_bulk_item = nullptr;
     std::optional<InventoryView> inventory_view;
     std::vector<std::size_t> inventory_rows;
     std::vector<const Item*> inventory_names;
     std::vector<SaleLine> inventory_batch;
+    SaleCategory inventory_scope = SaleCategory::all;
     SaleTotals inventory_batch_totals;
     LocalizedText inventory_receipt;
     std::uint64_t inventory_visit{};
     ULONGLONG next_inventory_sample{};
     bool inventory_receipt_ok = true;
     bool inventory_sellable_only = false;
+    bool inventory_no_matches = false;
     bool inventory_include_rare = false;
     bool inventory_review_batch = false;
     bool inventory_updating = false;
@@ -438,7 +472,7 @@ struct Window {
     bool can_sell = false;
     HWND hot = nullptr;
     Page page = Page::combat;
-    Status previous_status{};
+    Status previous_status = app.status();
     LocalizedText notice;
     LocalizedText item_receipt_message;
     const Item* receipt_item = nullptr;
@@ -513,6 +547,8 @@ struct Window {
     const wchar_t* button_text(int id) const {
         switch (id) {
         case unlock_id: return mode_button_text(previous_status, language);
+        case speed_decrease_id: return tr(L"动作速度减 0.1 倍", L"Decrease speed by 0.1");
+        case speed_increase_id: return tr(L"动作速度加 0.1 倍", L"Increase speed by 0.1");
         case item_previous_page_id: return tr(L"上一页", L"Previous");
         case item_next_page_id: return tr(L"下一页", L"Next");
         case language_id: return tr(L"English", L"中文");
@@ -528,10 +564,9 @@ struct Window {
             return inventory_sellable_only ? tr(L"显示全部", L"Show All") : tr(L"只看可售重复", L"Sellable Extras");
         case inventory_sell_id: return inventory_batch.empty() ? tr(L"远程出售", L"Sell Remotely")
                                                                 : tr(L"出售所选", L"Sell Selected");
-        case inventory_select_all_id: return inventory_batch.empty() ? tr(L"全选可售重复", L"Select All Extras")
-                                                                      : tr(L"清空选择", L"Clear Selection");
-        case inventory_rare_id: return inventory_include_rare ? tr(L"包括稀有武器（开启）", L"Include Rare Weapons (On)")
-                                                               : tr(L"包括稀有武器（关闭）", L"Include Rare Weapons (Off)");
+        case inventory_clear_id: return tr(L"清空选择", L"Clear Selection");
+        case inventory_rare_id: return inventory_include_rare ? tr(L"包括稀有武器和盾牌（开启）", L"Include Rare Weapons & Shields (On)")
+                                                               : tr(L"包括稀有武器和盾牌（关闭）", L"Include Rare Weapons & Shields (Off)");
         case inventory_bulk_item_id: {
             const auto* item = selected_inventory();
             return item && inventory_batch_line(item->id) ? tr(L"移出本项", L"Remove Item")
@@ -639,7 +674,9 @@ struct Window {
                 }
             }
         }
-        if (message == WM_LBUTTONDBLCLK && (button == window.item_previous_page || button == window.item_next_page))
+        if (message == WM_LBUTTONDBLCLK &&
+            (button == window.item_previous_page || button == window.item_next_page ||
+             button == window.speed_decrease || button == window.speed_increase))
             return DefSubclassProc(button, WM_LBUTTONDOWN, wparam, lparam);
         if (message == WM_MOUSEMOVE && window.hot != button) {
             if (window.hot) InvalidateRect(window.hot, nullptr, FALSE);
@@ -739,6 +776,7 @@ struct Window {
         for (std::size_t i = 0; i < buttons.size(); ++i) {
             const auto& feature = features[i];
             buttons[i] = create_button(feature.label.get(language), action_id + static_cast<int>(i));
+            if (feature.description.zh) update_feature_button(i);
             if (is_attribute(feature.action)) {
                 const auto stat = attribute_index(feature.action);
                 const HWND input = create_edit(L"", attribute_value_id + static_cast<int>(stat), numeric_input_limit, ES_CENTER);
@@ -804,8 +842,11 @@ struct Window {
         set_enabled(collection_select_all, false);
         set_enabled(collection_add, false);
         update_collection_view(true);
+        for (std::size_t i = 0; i < inventory_category_buttons.size(); ++i)
+            inventory_category_buttons[i] = create_button(inventory_categories[i].label.get(language),
+                                                           inventory_category_id + static_cast<int>(i));
         inventory_filter = create_button(button_text(inventory_filter_id), inventory_filter_id);
-        inventory_select_all = create_button(button_text(inventory_select_all_id), inventory_select_all_id);
+        inventory_clear = create_button(button_text(inventory_clear_id), inventory_clear_id);
         inventory_rare = create_button(button_text(inventory_rare_id), inventory_rare_id);
         inventory_list = create_control(WC_LISTVIEWW, L"", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL |
                                         LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER, inventory_list_id);
@@ -834,7 +875,9 @@ struct Window {
         }
 #endif
         souls = create_edit(L"100000", souls_id, numeric_input_limit, ES_CENTER);
+        speed_decrease = create_button(button_text(speed_decrease_id), speed_decrease_id);
         speed = create_edit(L"2.5", speed_id, numeric_input_limit, ES_CENTER);
+        speed_increase = create_button(button_text(speed_increase_id), speed_increase_id);
         apply_fonts();
         layout();
         update_catalog();
@@ -860,7 +903,7 @@ struct Window {
         };
         std::vector<Position> positions;
         positions.reserve(buttons.size() + hotkey_buttons.size() + nav.size() + attribute_inputs.size() +
-                          collection_groups.size() + 24);
+                          collection_groups.size() + inventory_category_buttons.size() + 24);
         const auto move = [&](HWND control, int x, int y, int width, int height, bool visible = true,
                               bool position_while_hidden = false) {
             const bool shown = (GetWindowLongPtrW(control, GWL_STYLE) & WS_VISIBLE) != 0;
@@ -893,7 +936,12 @@ struct Window {
             move(buttons[i], x, y, column_w - hotkey_width - 6, 48, visible);
             move(hotkey_buttons[i], hotkey_x, y + (has_input ? 25 : 11), hotkey_width, has_input ? 23 : 26, visible);
             if (feature.action == Action::souls_add) move(souls, hotkey_x, y, hotkey_width, 22, visible);
-            if (feature.action == Action::speed) move(speed, hotkey_x, y, hotkey_width, 22, visible);
+            if (feature.action == Action::speed) {
+                constexpr int step_width = 22, gap = 2;
+                move(speed_decrease, hotkey_x, y, step_width, 22, visible);
+                move(speed, hotkey_x + step_width + gap, y, hotkey_width - 2 * (step_width + gap), 22, visible);
+                move(speed_increase, hotkey_x + hotkey_width - step_width, y, step_width, 22, visible);
+            }
             if (stat_input) move(attribute_inputs[attribute_index(feature.action)], hotkey_x, y, hotkey_width, 22, visible);
         }
         move(apply_attributes_button, w - 190, 477, 164, 35, page == Page::stats);
@@ -927,9 +975,20 @@ struct Window {
         move(collection_add, collection_action_left, h - 147, collection_action_width, 34, collections_page);
         const bool inventory_page = page == Page::inventory;
         const bool reviewing = !inventory_batch.empty();
-        move(inventory_select_all, content, 145, 154, 31, inventory_page);
-        move(inventory_rare, content + 164, 145, 220, 31, inventory_page);
-        move(inventory_filter, w - 186, 145, 160, 31, inventory_page);
+        constexpr int category_gap = 5;
+        constexpr int extra_weapon_width = 16;
+        const int tag_count = static_cast<int>(inventory_category_buttons.size());
+        const int tag_space = item_width - inventory_category_label_width - extra_weapon_width - (tag_count - 1) * category_gap;
+        int tag_x = content + inventory_category_label_width;
+        for (int i = 0; i < tag_count; ++i) {
+            const int tag_width = (i + 1) * tag_space / tag_count - i * tag_space / tag_count +
+                                  (inventory_categories[i].category == SaleCategory::weapons ? extra_weapon_width : 0);
+            move(inventory_category_buttons[i], tag_x, 141, tag_width, 30, inventory_page);
+            tag_x += tag_width + category_gap;
+        }
+        move(inventory_rare, w - 482, 177, 190, 29, inventory_page);
+        move(inventory_clear, w - 284, 177, 112, 29, inventory_page);
+        move(inventory_filter, w - 164, 177, 138, 29, inventory_page);
         move(inventory_list, content, 241, item_width, h - 365, inventory_page);
         move(inventory_quantity, w - 234, h - 110, 54, 29, inventory_page && !reviewing, inventory_page);
         move(inventory_bulk_item, w - 288, h - 112, 108, 33, inventory_page && reviewing, inventory_page);
@@ -1119,9 +1178,13 @@ struct Window {
             fill(dc, rect, enabled ? accent_surface : hovered || pressed ? surface_hover : surface);
             stroke(dc, rect, enabled ? accent : line_color);
             const int right = rect.right - sx(feature.toggle ? 51 : 36);
+            const auto* description = feature.description.get(language);
             text(dc, feature.label.get(language), {rect.left + sx(12), rect.top + sx(4), right,
-                                    waiting ? rect.top + sx(27) : rect.bottom - sx(4)},
+                                    waiting || description ? rect.top + sx(27) : rect.bottom - sx(4)},
                  regular, disabled ? secondary : primary);
+            if (description)
+                text(dc, description, {rect.left + sx(12), rect.top + sx(25), right, rect.bottom - sx(4)},
+                     small, disabled ? muted : secondary);
             if (waiting)
                 text(dc, preset ? tr(L"待启用", L"Enable mods to apply") : tr(L"等待载入", L"Waiting to apply"),
                      {rect.left + sx(12), rect.top + sx(25), right, rect.bottom - sx(4)},
@@ -1139,6 +1202,13 @@ struct Window {
                 text(dc, L"›", {right, rect.top, rect.right - sx(9), rect.bottom},
                      heading, disabled ? muted : accent, DT_CENTER);
             }
+        } else if (id >= inventory_category_id && id < inventory_category_id + static_cast<int>(inventory_category_buttons.size())) {
+            const auto& tag = inventory_categories[id - inventory_category_id];
+            const bool active = !inventory_batch.empty() && inventory_scope == tag.category;
+            fill(dc, rect, active ? accent_surface : hovered || pressed ? surface_hover : surface);
+            stroke(dc, rect, active ? accent : line_color);
+            text(dc, tag.label.get(language), rect, language == Language::en ? small : regular,
+                 disabled ? muted : active ? accent : primary, DT_CENTER);
         } else if (id == inventory_rare_id) {
             fill(dc, rect, inventory_include_rare ? accent_surface : hovered ? surface_hover : surface);
             stroke(dc, rect, inventory_include_rare ? accent : line_color);
@@ -1148,8 +1218,9 @@ struct Window {
             stroke(dc, indicator, inventory_include_rare ? accent : muted);
             if (inventory_include_rare)
                 text(dc, L"✓", indicator, small, accent, DT_CENTER);
-            text(dc, tr(L"包括稀有武器", L"Include Rare Weapons"),
-                 {rect.left + sx(32), rect.top, rect.right - sx(8), rect.bottom}, regular, disabled ? muted : primary);
+            text(dc, tr(L"包括稀有武器和盾牌", L"Rare Weapons & Shields"),
+                 {rect.left + sx(32), rect.top, rect.right - sx(8), rect.bottom},
+                 language == Language::en ? small : regular, disabled ? muted : primary);
         } else if (id >= hotkey_bind_id && id <= hotkey_toggle_id) {
             bool highlighted = hotkeys_enabled;
             std::wstring_view label = button_text(hotkey_toggle_id);
@@ -1164,12 +1235,13 @@ struct Window {
             text(dc, label, {rect.left + sx(5), rect.top, rect.right - sx(5), rect.bottom},
                  small, highlighted ? accent : secondary, DT_CENTER);
         } else {
-            const wchar_t* label = button_text(id);
+            const wchar_t* label = id == speed_decrease_id ? L"−" : id == speed_increase_id ? L"+" : button_text(id);
             fill(dc, rect, disabled ? surface : hovered || pressed ? accent : accent_surface);
             stroke(dc, rect, disabled ? line_color : accent);
             const bool pager = id == item_previous_page_id || id == item_next_page_id;
             const bool collection_action = id == collection_add_id || id == collection_select_all_id;
-            text(dc, label, rect, (pager || collection_action) && language == Language::en ? small : regular,
+            const bool inventory_action = id == inventory_clear_id || id == inventory_filter_id || id == inventory_bulk_item_id;
+            text(dc, label, rect, (pager || collection_action || inventory_action) && language == Language::en ? small : regular,
                  disabled ? muted : hovered || pressed ? canvas : accent, DT_CENTER);
         }
         if ((draw.itemState & ODS_FOCUS) != 0) {
@@ -1453,8 +1525,9 @@ struct Window {
 
     std::wstring inventory_name(std::uint32_t id) const {
         if (const auto* item = catalog_item_by_id(id)) return std::wstring(display_name(*item, language));
+        // Only the last two digits encode reinforcement. Keep the infusion in the lookup ID.
         const auto level = id % 100;
-        if ((id >> 28) == 0 && level >= 1 && level <= 10) {
+        if (sale_category(id) == SaleCategory::weapons && level >= 1 && level <= 10) {
             if (const auto* base = catalog_item_by_id(id - level))
                 return std::wstring(display_name(*base, language)) + L" +" + std::to_wstring(level);
         }
@@ -1470,7 +1543,7 @@ struct Window {
     }
 
     unsigned inventory_amount(const InventoryGroup* selected) const {
-        if (!selected || !selected->sellable || selected->price < 0) return 0;
+        if (!selected || !selected->sellable || selected->price <= 0) return 0;
         const auto amount = read_number(inventory_quantity, true);
         if (!amount || *amount < 1 || *amount > selected->sellable) return 0;
         return static_cast<unsigned>(*amount);
@@ -1482,26 +1555,26 @@ struct Window {
         const bool reviewing = !inventory_batch.empty();
         const bool editing = !inventory_submitting && !close_after_work;
         set_enabled(inventory_filter, inventory_view.has_value());
-        set_enabled(inventory_select_all, editing && (reviewing || (inventory_view &&
-            std::ranges::any_of(inventory_view->rows, [this](const auto& item) { return can_bulk_select(item, inventory_include_rare); }))));
+        for (HWND button : inventory_category_buttons) set_enabled(button, editing && inventory_view.has_value());
+        set_enabled(inventory_clear, editing && reviewing);
         set_enabled(inventory_rare, editing);
         set_enabled(inventory_quantity, editing && can_sell && selected && selected->sellable);
         set_enabled(inventory_bulk_item, editing && selected && (inventory_batch_line(selected->id) ||
-                                                                can_bulk_select(*selected, inventory_include_rare)));
+                                                                can_bulk_select(*selected, inventory_include_rare, inventory_scope)));
         set_enabled(inventory_sell, editing && can_sell && (reviewing || inventory_amount(selected)));
         for (const auto& [control, visible] : {std::pair{inventory_quantity, !reviewing},
                                               std::pair{inventory_bulk_item, reviewing}}) {
             const bool shown = (GetWindowLongPtrW(control, GWL_STYLE) & WS_VISIBLE) != 0;
             if (shown != visible) ShowWindow(control, visible ? SW_SHOWNA : SW_HIDE);
         }
-        for (int id : {inventory_filter_id, inventory_select_all_id, inventory_rare_id, inventory_sell_id,
+        for (int id : {inventory_filter_id, inventory_clear_id, inventory_rare_id, inventory_sell_id,
                        inventory_bulk_item_id}) {
             const auto label = button_text(id);
             const HWND control = GetDlgItem(hwnd, id);
             if (input_value(control) != label) SetWindowTextW(control, label);
         }
         const int content = rail_width + 26;
-        const RECT top = bounds(content, 179, width() - content - 26, 32);
+        const RECT top = bounds(content, 177, width() - content - 26, 29);
         const RECT bottom = bounds(content, height() - 122, width() - content - 26, 76);
         InvalidateRect(hwnd, &top, FALSE);
         InvalidateRect(hwnd, &bottom, FALSE);
@@ -1543,33 +1616,48 @@ struct Window {
     }
 
     void refresh_inventory_batch() {
-        if (inventory_batch.empty()) inventory_review_batch = false;
+        if (inventory_batch.empty()) {
+            inventory_review_batch = false;
+            inventory_scope = SaleCategory::all;
+        }
         inventory_batch_totals = sale_totals(inventory_batch);
-        rebuild_inventory_rows(selected_inventory_id(), true);
+        for (HWND button : inventory_category_buttons) InvalidateRect(button, nullptr, FALSE);
+        // Clearing the last line must not arm a single-item sale on the old row.
+        rebuild_inventory_rows(inventory_batch.empty() ? std::nullopt : selected_inventory_id(), true);
     }
 
-    void select_inventory_extras() {
+    void select_inventory_extras(SaleCategory scope) {
         if (!inventory_view || inventory_submitting || close_after_work) return;
-        if (inventory_batch.empty()) {
-            inventory_batch = bulk_sale_lines(inventory_view->rows, inventory_include_rare);
-            inventory_review_batch = true;
-        } else {
-            inventory_batch.clear();
-        }
+        inventory_batch = bulk_sale_lines(inventory_view->rows, inventory_include_rare, scope);
+        inventory_scope = scope;
+        inventory_review_batch = !inventory_batch.empty();
+        inventory_no_matches = inventory_batch.empty();
+        refresh_inventory_batch();
+    }
+
+    void clear_inventory_selection() {
+        if (inventory_submitting || close_after_work) return;
+        inventory_batch.clear();
+        inventory_no_matches = false;
         refresh_inventory_batch();
     }
 
     void toggle_inventory_rare() {
         if (inventory_submitting || close_after_work) return;
         inventory_include_rare = !inventory_include_rare;
-        if (inventory_view && !inventory_batch.empty()) {
+        inventory_no_matches = false;
+        if (inventory_view && !inventory_batch.empty() &&
+            (inventory_scope == SaleCategory::all || has_rare_variants(inventory_scope))) {
             if (inventory_include_rare) {
                 for (const auto& item : inventory_view->rows)
-                    if (item.rarity == WeaponRarity::rare && can_bulk_select(item, true))
+                    if (item.rarity == WeaponRarity::rare && has_rare_variants(sale_category(item)) &&
+                        can_bulk_select(item, true, inventory_scope))
                         inventory_batch.push_back({item, item.sellable});
                 std::ranges::sort(inventory_batch, {}, [](const SaleLine& line) { return line.item.id; });
             } else {
-                std::erase_if(inventory_batch, [](const SaleLine& line) { return line.item.rarity == WeaponRarity::rare; });
+                std::erase_if(inventory_batch, [](const SaleLine& line) {
+                    return has_rare_variants(sale_category(line.item)) && line.item.rarity == WeaponRarity::rare;
+                });
             }
             refresh_inventory_batch();
         } else {
@@ -1583,12 +1671,13 @@ struct Window {
         if (!item || inventory_batch.empty() || inventory_submitting || close_after_work) return;
         const auto line = std::ranges::lower_bound(inventory_batch, item->id, {}, [](const SaleLine& entry) { return entry.item.id; });
         if (line != inventory_batch.end() && line->item.id == item->id) inventory_batch.erase(line);
-        else if (can_bulk_select(*item, inventory_include_rare)) inventory_batch.insert(line, {*item, item->sellable});
+        else if (can_bulk_select(*item, inventory_include_rare, inventory_scope)) inventory_batch.insert(line, {*item, item->sellable});
         refresh_inventory_batch();
     }
 
     void show_inventory(std::optional<InventoryView> view) {
         if (inventory_view == view) return;
+        inventory_no_matches = false;
         const bool same_owner = view && inventory_view && view->owner == inventory_view->owner;
         const auto selected = same_owner ? selected_inventory_id() : std::nullopt;
         const bool matches = same_owner && std::ranges::all_of(inventory_batch, [&](const SaleLine& line) {
@@ -1599,19 +1688,23 @@ struct Window {
             inventory_batch.clear();
             inventory_batch_totals = {};
             inventory_review_batch = false;
-            show_sale_receipt({false, {L"背包已变化，请重新选择要出售的装备。",
-                                      L"Inventory changed. Select the equipment again."}});
+            inventory_scope = SaleCategory::all;
+            for (HWND button : inventory_category_buttons) InvalidateRect(button, nullptr, FALSE);
+            show_sale_receipt({false, {L"背包已变化，请重新选择要出售的物品。",
+                                      L"Inventory changed. Select the items again."}});
         }
         inventory_view = std::move(view);
-        rebuild_inventory_rows(selected);
+        rebuild_inventory_rows(matches ? selected : std::nullopt);
     }
 
     void paint_inventory(HDC dc, int content, int w, int h) const {
         const auto count = std::to_wstring(inventory_rows.size());
-        const std::wstring summary = !inventory_view ? tr(L"载入角色后读取随身背包", L"Load a character to view carried items")
-            : inventory_review_batch ? count + tr(L" 种已选装备", inventory_rows.size() == 1 ? L" selected type" : L" selected types")
-                                     : count + tr(L" 种随身物品", inventory_rows.size() == 1 ? L" carried item type" : L" carried item types");
-        text(dc, summary, bounds(content, 179, w - content - 26, 32), regular, secondary);
+        text(dc, tr(L"一键选重复", L"Select extras"), bounds(content, 141, inventory_category_label_width - 4, 30),
+             language == Language::en ? small : regular, secondary);
+        const std::wstring summary = !inventory_view ? tr(L"请载入角色", L"Load a character")
+            : inventory_review_batch ? count + tr(L" 种已选物品", inventory_rows.size() == 1 ? L" selected type" : L" selected types")
+                                     : count + tr(L" 种物品", inventory_rows.size() == 1 ? L" item type" : L" item types");
+        text(dc, summary, bounds(content, 177, w - content - 490, 29), small, secondary);
         const RECT header = bounds(content, 213, w - content - 26, 28);
         fill(dc, header, rail);
         stroke(dc, header, line_color);
@@ -1633,17 +1726,21 @@ struct Window {
             hint = language == Language::en ? count + L" selected · " + souls + L" souls"
                                             : L"已选 " + count + L" 件 · 预计 " + souls + L" 魂";
             if (!previous_status.writable)
-                hint += tr(L"（待启用修改）", L" (enable mods to sell)");
+                hint += previous_status.armed ? tr(L"（等待角色就绪）", L" (waiting for character)")
+                                              : tr(L"（待启用修改）", L" (enable mods to sell)");
         } else if (item && item->sellable && !previous_status.writable)
-            hint = tr(L"启用离线修改后可出售", L"Enable Offline Mods to sell");
+            hint = previous_status.armed ? tr(L"离线角色就绪后可出售", L"Waiting for an offline character")
+                                         : tr(L"启用离线修改后可出售", L"Enable Offline Mods to sell");
         else if (amount) {
             const auto total = std::to_wstring(static_cast<std::int64_t>(item->price) * amount);
             hint = tr(L"预计获得 ", L"Estimated: ") + total + tr(L" 魂", L" souls");
         } else if (item && item->sellable) {
             hint = tr(L"请输入 1 至 ", L"Enter a quantity from 1 to ") + std::to_wstring(item->sellable);
+        } else if (!item && inventory_no_matches) {
+            hint = tr(L"该类别下没有可售的重复物品", L"No sellable extras in this category");
         } else if (inventory_view) {
             hint = item ? tr(L"此物品没有可售的重复件", L"No sellable extras for this item")
-                        : tr(L"选择要出售的重复装备", L"Select extra equipment to sell");
+                        : tr(L"选择要出售的重复物品", L"Select extra items to sell");
         }
         text(dc, hint, bounds(content, h - 112, w - content - 297, 33), reviewing ? small : regular,
              reviewing || amount ? primary : muted);
@@ -2169,6 +2266,10 @@ struct Window {
 
     void update_feature_button(std::size_t i) {
         std::wstring label = features[i].label.get(language);
+        if (const auto* description = features[i].description.get(language)) {
+            label += tr(L"，", L", ");
+            label += description;
+        }
         switch (toggle_states[i]) {
         case ToggleState::preset: label += tr(L"，待启用", L", mods not enabled"); break;
         case ToggleState::waiting: label += tr(L"，等待载入", L", waiting to apply"); break;
@@ -2187,9 +2288,11 @@ struct Window {
         for (std::size_t i = 0; i < buttons.size(); ++i) update_feature_button(i);
         for (const int id : {unlock_id, language_id, grant_id, item_previous_page_id, item_next_page_id,
                              hotkey_toggle_id, apply_attributes_id, github_id, collection_filter_id,
-                             inventory_filter_id, inventory_sell_id, inventory_select_all_id,
-                             inventory_rare_id, inventory_bulk_item_id})
+                             inventory_filter_id, inventory_sell_id, inventory_clear_id,
+                             inventory_rare_id, inventory_bulk_item_id, speed_decrease_id, speed_increase_id})
             SetDlgItemTextW(hwnd, id, button_text(id));
+        for (std::size_t i = 0; i < inventory_category_buttons.size(); ++i)
+            SetWindowTextW(inventory_category_buttons[i], inventory_categories[i].label.get(language));
         update_collection_view(false, true);
         update_inventory_headers();
         update_hotkey_labels();
@@ -2213,6 +2316,8 @@ struct Window {
     }
 
     void sync_app_view(bool grant_available, bool gesture_available, bool grant_pending, item_timing::Time finished = {}) {
+        const bool grant_changed = can_grant != grant_available || can_grant_gesture != gesture_available ||
+                                   grant_readback_pending != grant_pending;
         can_grant = grant_available;
         can_grant_gesture = gesture_available;
         grant_readback_pending = grant_pending;
@@ -2229,7 +2334,9 @@ struct Window {
         const Status& status = app.status();
         const bool connection_changed = status.writable != previous_status.writable ||
                                         status.armed != previous_status.armed || status.found != previous_status.found;
-        const bool status_changed = connection_changed || status.pid != previous_status.pid || status.message != previous_status.message;
+        const bool status_changed = connection_changed || status.pid != previous_status.pid ||
+                                    status.confirming_character != previous_status.confirming_character ||
+                                    status.message != previous_status.message;
         if (status_changed) {
             notice.clear();
             if (status.armed != previous_status.armed) SetWindowTextW(unlock, mode_button_text(status, language));
@@ -2256,14 +2363,16 @@ struct Window {
             }
         }
         set_enabled(speed, !app.requested(Action::speed));
-        update_grant();
+        // Selection, page and collection changes already refresh their own controls.
+        // An unchanged poll should not walk the entire selection or re-read button labels.
+        if (connection_changed || grant_changed || app_work_kind != AppWork::poll) update_grant();
         const bool sale_available = app.can_sell_inventory();
         if (std::exchange(can_sell, sale_available) != sale_available || connection_changed) update_inventory_controls();
         if (const auto receipt = app.take_sale_receipt()) show_sale_receipt(*receipt);
     }
 
-    void report(Result result, HWND input = nullptr, bool integral = true) {
-        if (input && result.amount) set_input_value(input, *result.amount, integral);
+    void report(Result result, HWND input = nullptr) {
+        if (input && result.amount) set_input_value(input, *result.amount, true);
         notice = std::move(result.message);
         notice_ok = result.ok;
         invalidate_status();
@@ -2300,7 +2409,8 @@ struct Window {
     }
 
     void update_status_timer() {
-        const UINT interval = previous_status.found && previous_status.armed ? active_status_poll_ms : idle_status_poll_ms;
+        const UINT interval = !previous_status.found || !previous_status.armed ? idle_status_poll_ms :
+                              previous_status.confirming_character ? ui_frame_ms : active_status_poll_ms;
         if (interval != status_interval && SetTimer(hwnd, status_timer, interval, nullptr)) status_interval = interval;
     }
 
@@ -2354,6 +2464,8 @@ struct Window {
 
     void close() {
         const bool already_closing = std::exchange(close_after_work, true);
+        KillTimer(hwnd, speed_step_timer);
+        speed_step = SpeedStep::idle;
         app_commands.clear();
         if (!app_work.valid() || app_work_kind != AppWork::grant) grant_request.reset();
         if (!app_work.valid() || app_work_kind != AppWork::collection_grant) collection_grant_queued = false;
@@ -2447,7 +2559,7 @@ struct Window {
             show_inventory(std::move(update.inventory));
         if (kind == AppWork::sale && update.result) show_sale_receipt(*update.result);
         else if (update.result && kind != AppWork::grant && kind != AppWork::collection_grant)
-            report(std::move(*update.result), feedback.input, feedback.integral);
+            report(std::move(*update.result), feedback.input);
         while (!app_work.valid() && !app_commands.empty()) {
             auto command = std::move(app_commands.front());
             app_commands.pop_front();
@@ -2508,7 +2620,16 @@ struct Window {
         if (bulk) {
             const auto types = std::to_wstring(request.lines.size());
             message = language == Language::en ? L"Sell " + count + L" items across " + types + L" types for " + total + L" souls?"
-                                               : L"出售已选的 " + types + L" 种装备，共 " + count + L" 件，预计获得 " + total + L" 魂？";
+                                               : L"出售已选的 " + types + L" 种物品，共 " + count + L" 件，预计获得 " + total + L" 魂？";
+            std::uint64_t stacked{};
+            for (const auto& line : request.lines)
+                if (!inventory_equipment(line.item.id)) stacked += line.quantity;
+            if (stacked) {
+                const auto units = std::to_wstring(stacked);
+                message += language == Language::en
+                    ? L"\n\nIncludes " + units + L" units of goods, ammunition or spells. At least one of each will remain."
+                    : L"\n\n其中道具、箭矢或法术共 " + units + L" 件，每种至少保留 1 件。";
+            }
             constexpr std::size_t visible_lines = 8;
             for (std::size_t i = 0; i < std::min(visible_lines, request.lines.size()); ++i) {
                 const auto& line = request.lines[i];
@@ -2540,13 +2661,42 @@ struct Window {
         });
     }
 
+    void apply_speed_step() {
+        if (speed_step != SpeedStep::timer || close_after_work) return;
+        KillTimer(hwnd, speed_step_timer);
+        speed_step = SpeedStep::queued;
+        when_app_idle([this] {
+            speed_step = SpeedStep::idle;
+            if (!app.requested(Action::speed)) return;
+            const auto rate = read_number(speed, false);
+            if (rate && app.update_requested_speed(*rate)) start_app_task();
+        });
+    }
+
+    void step_speed(int direction) {
+        if (close_after_work) return;
+        const auto current = read_number(speed, false);
+        if (!current) {
+            SetFocus(speed);
+            SendMessageW(speed, EM_SETSEL, 0, -1);
+            report({false, {L"请输入有效的速度倍率。", L"Enter a valid speed multiplier."}});
+            return;
+        }
+        const double rate = std::clamp(*current + direction * 0.1, 0.1, 10.0);
+        if (rate == *current) return;
+        set_input_value(speed, rate, false);
+        // A queued update reads the latest displayed value when the worker becomes idle.
+        if (speed_step == SpeedStep::queued) return;
+        speed_step = SpeedStep::timer;
+        if (!SetTimer(hwnd, speed_step_timer, 80, nullptr)) apply_speed_step();
+    }
+
     void activate(std::size_t index, bool from_hotkey = false) {
-        if (!availability[index]) return;
+        if (close_after_work || !availability[index]) return;
         const Feature& feature = features[index];
         const Action action = feature.action;
         if (!feature.toggle && !previous_status.writable) {
-            report({false, {L"请先启用离线修改并载入角色，再提交此操作。",
-                            L"Enable Offline Mods and load a character before submitting this action."}});
+            report(previous_status.not_ready());
             return;
         }
         double value = 0;
@@ -2554,30 +2704,33 @@ struct Window {
             report({false, {L"请输入整数魂数量。", L"Enter a whole number of souls."}});
             return;
         }
-        if (action == Action::speed && toggle_states[index] == ToggleState::off && !normalize_input(speed, 0.1, 10, false, value)) {
-            report({false, {L"请输入有效的速度倍率。", L"Enter a valid speed multiplier."}});
-            return;
-        }
         if (action == Action::reset_level &&
             !confirm(tr(L"重置等级", L"Reset Level"),
                      tr(L"确定将当前角色的九项属性和等级恢复到起始职业的数值？",
                         L"Reset all nine attributes and the level to this character's starting class values?")))
             return;
-        const HWND input = action == Action::souls_add ? souls : action == Action::speed ? speed : nullptr;
+        const HWND input = action == Action::souls_add ? souls : nullptr;
         const auto invoked_binding = hotkeys[index];
-        when_app_idle([this, action, value, input, from_hotkey, invoked_binding, index] {
+        const bool enable = toggle_states[index] == ToggleState::off;
+        when_app_idle([this, action, value, input, from_hotkey, invoked_binding, index, enable]() mutable {
             if (from_hotkey && (!hotkeys_enabled || !hotkey_context_eligible() || hotkeys[index] != invoked_binding))
                 return;
+            // Duplicate clicks on the same displayed switch share one intended state.
+            if (features[index].toggle && app.requested(action) == enable) return;
+            if (action == Action::speed && enable && !normalize_input(speed, 0.1, 10, false, value)) {
+                report({false, {L"请输入有效的速度倍率。", L"Enter a valid speed multiplier."}});
+                return;
+            }
             start_feature([action, value](App& application) { return application.invoke(action, value); },
-                          {input, action != Action::speed, action == Action::reset_level});
+                          {input, action == Action::reset_level});
+            if (action == Action::speed && enable && app_work.valid()) set_enabled(speed, false);
         });
     }
 
     void submit_attributes() {
         if (page != Page::stats || attribute_submission_pending || close_after_work || !has_attribute_draft()) return;
         if (!previous_status.writable || !attributes) {
-            report({false, {L"请先启用离线修改并载入角色，再应用属性。",
-                            L"Enable Offline Mods and load a character before applying attributes."}});
+            report(previous_status.not_ready());
             return;
         }
         AttributeChanges changes{*attributes, {}};
@@ -2624,7 +2777,7 @@ struct Window {
         grant_from_collection = false;
         receipt_item = &item;
         if (!previous_status.writable) {
-            show_grant_receipt({false, {L"请先启用离线修改并载入角色。", L"Enable Offline Mods and load a character first."}});
+            show_grant_receipt(previous_status.not_ready());
             return;
         }
         if (!grant_available_for(item)) {
@@ -2661,7 +2814,7 @@ struct Window {
         grant_from_collection = true;
         receipt_item = nullptr;
         if (!previous_status.writable) {
-            show_grant_receipt({false, {L"请先启用离线修改并载入角色。", L"Enable Offline Mods and load a character first."}});
+            show_grant_receipt(previous_status.not_ready());
             return;
         }
         collection_grant_queued = true;
@@ -2881,6 +3034,7 @@ struct Window {
                 const UINT new_state = header.code == LVN_ITEMCHANGED ? reinterpret_cast<NMLISTVIEW&>(header).uNewState
                                                                     : reinterpret_cast<NMLVODSTATECHANGE&>(header).uNewState;
                 if ((old_state ^ new_state) & LVIS_SELECTED) {
+                    inventory_no_matches = false;
                     set_input_value(inventory_quantity, 1, true);
                     update_inventory_controls();
                 }
@@ -3028,11 +3182,15 @@ struct Window {
         } else if (id == collection_add_id) {
             grant_selected_collection();
         } else if (id == inventory_filter_id && page == Page::inventory) {
+            inventory_no_matches = false;
             if (inventory_batch.empty()) inventory_sellable_only = !inventory_sellable_only;
             else inventory_review_batch = !inventory_review_batch;
             rebuild_inventory_rows(selected_inventory_id(), true);
-        } else if (id == inventory_select_all_id && page == Page::inventory) {
-            select_inventory_extras();
+        } else if (id >= inventory_category_id && id < inventory_category_id + static_cast<int>(inventory_category_buttons.size()) &&
+                   page == Page::inventory) {
+            select_inventory_extras(inventory_categories[id - inventory_category_id].category);
+        } else if (id == inventory_clear_id && page == Page::inventory) {
+            clear_inventory_selection();
         } else if (id == inventory_rare_id && page == Page::inventory) {
             toggle_inventory_rare();
         } else if (id == inventory_bulk_item_id && page == Page::inventory) {
@@ -3041,6 +3199,8 @@ struct Window {
             sell_selected_inventory();
         } else if (id >= action_id && id < action_id + static_cast<int>(buttons.size())) {
             activate(static_cast<std::size_t>(id - action_id));
+        } else if ((id == speed_decrease_id || id == speed_increase_id) && page == Page::resources) {
+            step_speed(id == speed_increase_id ? 1 : -1);
         } else if (id == grant_id) {
             grant_selected();
         } else if (id == apply_attributes_id) {
@@ -3059,8 +3219,10 @@ struct Window {
                                                         SW_SHOWNORMAL)) <= 32)
                 report({false, {L"无法打开 GitHub 项目页面。", L"Could not open the GitHub project page."}});
         } else if (id == unlock_id) {
-            when_app_idle([this] {
-                start_feature([](App& application) { return application.unlock(); });
+            // Queue the action shown on the button, even if a previous click is still pending.
+            when_app_idle([this, enable = !previous_status.armed] {
+                if (enable == previous_status.armed) return;
+                start_feature([enable](App& application) { return application.set_mods_enabled(enable); });
             });
         }
     }
@@ -3147,6 +3309,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         if (wparam == layout_timer) window->apply_pending_layout();
         if (wparam == item_wheel_timer && window->item_wheel_active) window->apply_item_wheel_scroll();
         if (wparam == item_thumb_timer && window->item_thumb_active) window->apply_item_thumb();
+        if (wparam == speed_step_timer) window->apply_speed_step();
         return 0;
     case item_selection_message:
         window->update_selection();
@@ -3187,6 +3350,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpar
         KillTimer(hwnd, item_filter_timer);
         KillTimer(hwnd, item_page_timer);
         KillTimer(hwnd, layout_timer);
+        KillTimer(hwnd, speed_step_timer);
         PostQuitMessage(0);
         return 0;
     }

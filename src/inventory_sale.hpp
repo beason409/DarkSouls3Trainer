@@ -42,10 +42,12 @@ struct InventoryOwner {
 };
 
 enum class WeaponRarity { ordinary, rare, unknown };
+enum class SaleCategory { all, weapons, armor, rings, goods, ammunition, spells, shields };
 
 struct SaleTerms {
     int price = -1;
     WeaponRarity rarity = WeaponRarity::unknown;
+    bool shield{};
 };
 
 struct InventoryGroup {
@@ -56,6 +58,7 @@ struct InventoryGroup {
     unsigned sellable{};
     int price = -1;
     WeaponRarity rarity = WeaponRarity::ordinary;
+    bool shield{};
 
     bool operator==(const InventoryGroup&) const = default;
 };
@@ -78,7 +81,7 @@ struct SaleRequest {
 };
 
 struct SaleTotals {
-    unsigned quantity{};
+    std::uint64_t quantity{};
     std::int64_t souls{};
 };
 
@@ -92,6 +95,9 @@ struct SaleCopy {
     SaleSlot retained;
     std::uint32_t item_id;
     int unit_price;
+    // One merchant operation per inventory slot, including a partial stack.
+    std::uint32_t before = 1;
+    std::uint32_t quantity = 1;
 };
 
 struct SaleExecution {
@@ -109,6 +115,21 @@ constexpr bool valid_inventory_id(std::uint32_t id) {
     return (category <= 2 || category == 4) && param_id && param_id != 0x0fff'ffffu;
 }
 
+constexpr SaleCategory sale_category(std::uint32_t id) {
+    switch (id >> 28) {
+    case 0: return inventory_equipment(id) ? SaleCategory::weapons : SaleCategory::ammunition;
+    case 1: return SaleCategory::armor;
+    case 2: return SaleCategory::rings;
+    case 4: return id <= 0x400f'ffffu ? SaleCategory::goods : SaleCategory::spells;
+    default: return SaleCategory::all;
+    }
+}
+
+constexpr SaleCategory sale_category(const InventoryGroup& item) {
+    const auto category = sale_category(item.id);
+    return category == SaleCategory::weapons && item.shield ? SaleCategory::shields : category;
+}
+
 constexpr WeaponRarity weapon_rarity(std::int32_t material_set) {
     // Steam 1.15.2 uses 2000 for Titanite Scale and 2200 for Twinkling Titanite.
     if (material_set == 2000 || material_set == 2200) return WeaponRarity::rare;
@@ -116,9 +137,12 @@ constexpr WeaponRarity weapon_rarity(std::int32_t material_set) {
     return WeaponRarity::unknown;
 }
 
-constexpr bool can_bulk_select(const InventoryGroup& item, bool include_rare) {
-    return item.sellable && inventory_equipment(item.id) && item.price >= 0 &&
-           (item.rarity == WeaponRarity::ordinary || (include_rare && item.rarity == WeaponRarity::rare));
+constexpr bool can_bulk_select(const InventoryGroup& item, bool include_rare, SaleCategory category = SaleCategory::all) {
+    const auto kind = sale_category(item);
+    return valid_inventory_id(item.id) && item.sellable && item.sellable < item.units && item.price > 0 &&
+           (category == SaleCategory::all || category == kind) &&
+           ((kind != SaleCategory::weapons && kind != SaleCategory::shields) || item.rarity == WeaponRarity::ordinary ||
+            (include_rare && item.rarity == WeaponRarity::rare));
 }
 
 std::optional<CarriedInventory> read_carried_inventory(const Process& process, std::uintptr_t attributes);
@@ -126,6 +150,7 @@ std::optional<CarriedInventory> read_carried_inventory(const Process& process, s
 class SalePrices {
 public:
     void refresh(const Process& process);
+    bool load_table(unsigned index, std::span<const std::uint8_t> data);
     SaleTerms lookup(std::uint32_t id) const;
 
 private:
@@ -137,15 +162,16 @@ private:
         std::uintptr_t address{};
         std::vector<Price> rows;
     };
-    std::array<Table, 3> tables_;
+    std::array<Table, 4> tables_;
 };
 
 std::vector<InventoryGroup> group_inventory(const CarriedInventory& inventory, const SalePrices& prices);
-std::vector<SaleLine> bulk_sale_lines(std::span<const InventoryGroup> items, bool include_rare);
+std::vector<SaleLine> bulk_sale_lines(std::span<const InventoryGroup> items, bool include_rare,
+                                      SaleCategory category = SaleCategory::all);
 SaleTotals sale_totals(std::span<const SaleLine> lines);
 std::optional<std::vector<SaleCopy>> plan_inventory_sale(const CarriedInventory& inventory, std::span<const SaleLine> lines);
 std::optional<SaleTotals> verify_sold_copies(const CarriedInventory& after, std::span<const SaleLine> lines,
-                                            std::span<const SaleCopy> plan);
+                                            std::span<const SaleCopy> plan, std::optional<unsigned> sold = std::nullopt);
 
 bool verify_inventory_sale(const Process& process);
 SaleExecution execute_inventory_sale(const Process& process, const InventoryOwner& owner, std::span<const SaleCopy> plan,

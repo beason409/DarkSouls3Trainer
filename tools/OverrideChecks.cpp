@@ -89,6 +89,22 @@ int main() {
     unsigned balance{};
     check(journal.empty() && mem.read_bytes(wallet.address, &balance, sizeof(balance)) && balance == 500,
           "confirmed persistent edit commits without a restore record");
+
+    constexpr ds3::WriteOwner table{ds3::OwnerKind::drop_table, 42};
+    mem.bytes.fill(0);
+    for (const unsigned address : {8u, 0u, 12u, 2u, 10u}) {
+        mem.bytes[address] = 17;
+        check(journal.acquire(mem, Action::drop_rate, {address, table, UINT16_MAX, 2}, 0, 17),
+              "out-of-order adjacent weights are independent");
+    }
+    check(!journal.acquire(mem, Action::health, {7, table, UINT16_MAX, 2}, 0),
+          "a field starting in a gap cannot overlap the next range");
+    check(!journal.acquire(mem, Action::health, {9, table, 0xff, 1}, 0),
+          "a field starting inside a range cannot slip past the index");
+    check(journal.release(mem, Action::drop_rate, current) && journal.empty(),
+          "out-of-order journal release completes");
+    for (const unsigned address : {8u, 0u, 12u, 2u, 10u})
+        check(mem.bytes[address] == 17, "each weight restores its own original value");
     if (!failures) std::puts("Override and commit checks passed.");
     return failures ? 1 : 0;
 }

@@ -13,7 +13,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (args) LocalFree(args);
 
     ds3::App app(instance);
-    if (!probe) return ds3::run_window(instance, show, app);
+    if (!probe) {
+        // Arm once per window. Reconnecting must respect a player's manual opt-out.
+        app.set_mods_enabled(true);
+        return ds3::run_window(instance, show, app);
+    }
 
     const HANDLE std_out = GetStdHandle(STD_OUTPUT_HANDLE);
     if (std_out == nullptr || std_out == INVALID_HANDLE_VALUE) {

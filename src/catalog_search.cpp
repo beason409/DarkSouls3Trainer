@@ -12,8 +12,7 @@ namespace {
 
 constexpr std::wstring_view whitespace = L" \t\r\n";
 
-std::wstring normalize(std::wstring_view text) {
-    std::wstring normalized(text);
+void normalize(std::wstring& normalized) {
     for (auto& character : normalized) {
         if (character >= L'\uff01' && character <= L'\uff5e') character -= L'\ufee0';
         if (character == L'\u3000') character = L' ';
@@ -21,7 +20,6 @@ std::wstring normalize(std::wstring_view text) {
         if (character >= L'A' && character <= L'Z') character += L'a' - L'A';
     }
     if (!normalized.empty()) CharLowerBuffW(normalized.data(), static_cast<DWORD>(normalized.size()));
-    return normalized;
 }
 
 char pinyin_letter(wchar_t character) {
@@ -172,18 +170,27 @@ bool term_matches(const CatalogSearchKey& key, const CatalogSearchTerm& term) {
 
 CatalogSearchKey make_catalog_search_key(std::initializer_list<std::wstring_view> fields) {
     CatalogSearchKey key;
+    std::size_t length = 0;
+    for (const auto field : fields)
+        if (!field.empty()) length += field.size() + 1;
+    key.text.reserve(length);
+    for (const auto field : fields)
+        if (!field.empty()) key.text.append(field).push_back(L'\n');
+    // Normalize once per row. Keep phonetic boundaries between fields and aliases.
+    normalize(key.text);
+    std::size_t offset = 0;
     for (const auto field : fields) {
         if (field.empty()) continue;
-        const auto normalized = normalize(field);
-        key.text.append(normalized).push_back(L'\n');
-        add_phonetics(key, normalized);
+        add_phonetics(key, std::wstring_view(key.text).substr(offset, field.size()));
+        offset += field.size() + 1;
     }
     return key;
 }
 
 CatalogSearchQuery make_catalog_search_query(std::wstring_view query) {
     CatalogSearchQuery parsed;
-    const auto normalized = normalize(query);
+    std::wstring normalized(query);
+    normalize(normalized);
     const auto start = normalized.find_first_not_of(whitespace);
     if (start == std::wstring::npos) return parsed;
     const std::wstring_view trimmed(normalized.data() + start, normalized.find_last_not_of(whitespace) - start + 1);

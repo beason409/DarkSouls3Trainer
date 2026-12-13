@@ -42,9 +42,18 @@ public:
         const auto before = actual & field.mask;
         if (expected && before != *expected) return false;
         const std::size_t claim = static_cast<std::size_t>(action);
-        for (auto& record : records_) {
+        // Disjoint ranges stay sorted. Masks sharing a range are adjacent, so
+        // adding a large, increasing sequence of weights avoids a full scan.
+        const auto end_address = [](const Record& record) {
+            return record.field.address + record.field.size;
+        };
+        auto position = records_.end();
+        if (!records_.empty() && field.address < end_address(records_.back()))
+            position = std::ranges::upper_bound(records_, field.address, {}, end_address);
+        for (; position != records_.end(); ++position) {
+            auto& record = *position;
             const auto& other = record.field;
-            if (field.address >= other.address + other.size || other.address >= field.address + field.size) continue;
+            if (other.address >= field.address + field.size) break;
             if (other.address != field.address || other.size != field.size || other.owner != field.owner) return false;
             if (!(other.mask & field.mask)) continue;
             if (other != field || record.after != value || before != value) return false;
@@ -53,7 +62,7 @@ public:
             return true;
         }
 
-        Record& record = records_.emplace_back(field, before, value, Claims{});
+        Record& record = *records_.emplace(position, field, before, value, Claims{});
         record.claims.set(claim);
         claims_.set(claim);
         if (before == value) return true;

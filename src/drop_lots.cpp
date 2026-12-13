@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstring>
+#include <memory>
 #include <utility>
 
 namespace ds3 {
@@ -75,9 +77,9 @@ std::optional<DropLots> find_drop_lots(const Process& process) {
     if (!process.read_bytes(row_base, rows.data(), rows.size() * sizeof(ItemLotRow)) ||
         drop_lot_table(process) != table) return std::nullopt;
 
-    DropLots result{table, {}};
+    DropLots result{table, {}, {}};
     for (std::size_t row_index = 0; row_index < rows.size(); ++row_index) {
-        const auto& row = rows[row_index];
+        auto& row = rows[row_index];
         if (row.acquisition_flag > 0 || row.cumulative_flag > 0 || row.cumulative_limit ||
             row.cumulative_reset_flags || row.clear_count != -1 ||
             std::ranges::any_of(row.cumulative_weights, [](auto weight) { return weight != 0; }))
@@ -105,9 +107,38 @@ std::optional<DropLots> find_drop_lots(const Process& process) {
             const auto address = row_base + row_index * sizeof(ItemLotRow) +
                                  offsetof(ItemLotRow, weights) + slot * sizeof(std::uint16_t);
             result.empty_weights.push_back({address, row.weights[slot]});
+            row.weights[slot] = 0;
         }
     }
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(rows.data());
+    result.applied_rows.assign(bytes, bytes + rows.size() * sizeof(ItemLotRow));
     return result;
+}
+
+DropLotState inspect_drop_lots(const Process& process, const DropLots& previous) {
+    const auto table = drop_lot_table(process);
+    if (!table || !read_param_rows(process, table, item_lot)) return DropLotState::unavailable;
+    if (table != previous.table)
+        return drop_lot_table(process) == table ? DropLotState::replaced : DropLotState::unavailable;
+
+    // The game may reuse a table address after a load. Compare the whole row
+    // block once, including item IDs and conditions, before retaining any claim.
+    const auto base = table + item_lot.first_offset;
+    constexpr auto size = item_lot.row_count * sizeof(ItemLotRow);
+    auto rows = std::make_unique_for_overwrite<std::uint8_t[]>(size);
+    if (previous.applied_rows.size() != size || previous.empty_weights.empty() ||
+        !process.read_bytes(base, rows.get(), size) || drop_lot_table(process) != table)
+        return DropLotState::unavailable;
+    if (std::memcmp(rows.get(), previous.applied_rows.data(), size) == 0) return DropLotState::applied;
+
+    for (const auto& weight : previous.empty_weights) {
+        const auto offset = weight.address - base;
+        if (offset > size - sizeof(weight.weight)) return DropLotState::changed;
+        std::uint16_t current{};
+        std::memcpy(&current, rows.get() + offset, sizeof(current));
+        if (current != weight.weight) return DropLotState::changed;
+    }
+    return DropLotState::original;
 }
 
 }

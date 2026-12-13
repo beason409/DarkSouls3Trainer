@@ -60,6 +60,9 @@ struct Status {
     unsigned long pid{};
     LocalizedText message;
     bool armed{};
+    bool confirming_character{};
+
+    Result not_ready() const;
 };
 
 struct Item {
@@ -97,7 +100,8 @@ public:
     bool requested(Action action) const;
     bool enabled(Action action) const;
     bool available(Action action) const;
-    Result unlock();
+    Result set_mods_enabled(bool enabled);
+    bool update_requested_speed(double value);
     Result invoke(Action action, double value = 0);
     std::optional<AttributeSnapshot> read_attributes() const;
     std::optional<CollectionProgress> read_collections() const;

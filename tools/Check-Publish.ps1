@@ -74,7 +74,7 @@ function Test-DocumentationJpeg([byte[]]$Bytes) {
 }
 
 function Assert-PublicFile([string]$Path, [byte[]]$Bytes) {
-    if ($Path -cmatch '^docs/images/(?:attributes|combat|items|resources)-(?:en|zh-CN)\.jpg$') {
+    if ($Path -cmatch '^docs/images/(?:attributes|collections|combat|inventory|items|resources)-(?:en|zh-CN)\.jpg$') {
         if (!(Test-DocumentationJpeg $Bytes)) { throw "Publication check: unexpected JPEG metadata or structure in $Path." }
         return
     }
